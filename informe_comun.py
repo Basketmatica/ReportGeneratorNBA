@@ -22,6 +22,8 @@ Cada generador aporta solo lo propio de su fuente:
           "trayectoria": [{columna: valor}, …],       # más reciente primero
           "records":   {métrica: {"valor", "partido"}},
           "nota_temporada": "…",
+          "muestras": {"temporada": {métrica: n}, "carrera": {métrica: n},
+                       "trayectoria": [{métrica: n}, …]},   # opcional, ver `umbrales`
         }
 
 Todo lo demás es común. En particular, el LLM recibe exactamente los datos que
@@ -93,6 +95,8 @@ class Competicion:
     leyenda_avanzadas: str
     leyenda_ratios: str
     max_trayectoria: int = 12
+    # métrica → (muestra con fiabilidad 0,5, unidad). Sin umbrales no se marca nada.
+    umbrales: Optional[Dict[str, Tuple[float, str]]] = None
 
     @property
     def clave_normalizado(self) -> str:
@@ -140,9 +144,51 @@ def _columnas(stats: Optional[Dict[str, Any]], cols: Columnas) -> Dict[str, Any]
     return {k: stats[k] for k, _ in cols if stats.get(k) not in _VACIOS}
 
 
+# ─── Muestra corta ────────────────────────────────────────────────────────────
+
+AVISO_MUESTRA = "* Muestra corta: pesa más el azar que el jugador (fiabilidad inferior a 0,5)."
+
+
+def _cortas(muestras: Optional[Dict[str, float]], comp: Competicion) -> Dict[str, str]:
+    """Métricas con fiabilidad n/(n+M) inferior a 0,5: {'%3P': '82 triples, fiabilidad 0,28'}."""
+    out = {}
+    for metrica, n in (muestras or {}).items():
+        m, unidad = (comp.umbrales or {}).get(metrica, (0, ""))
+        fiabilidad = round(n / (n + m), 2) if m else 1  # redondeada: es la que lee el usuario
+        if fiabilidad < 0.5:
+            out[metrica] = f"{n:.0f} {unidad}, fiabilidad {fiabilidad:.2f}".replace(".", ",")
+    return out
+
+
+def _muestra_corta(
+    muestras: Dict[str, Any], trayectoria: List[Dict[str, Any]], comp: Competicion
+) -> Dict[str, Any]:
+    """Solo lo que el informe marca con asterisco. En la trayectoria, por temporada."""
+    filas = {
+        t.get("Temporada"): [k for k, _ in comp.col_trayectoria if k in _cortas(m, comp)]
+        for t, m in zip(trayectoria, muestras.get("trayectoria") or [])
+    }
+    return {
+        "temporada": _cortas(muestras.get("temporada"), comp),
+        "carrera": _cortas(muestras.get("carrera"), comp),
+        "trayectoria": filas,
+    }
+
+
+def _marcar(stats: Dict[str, Any], cortas: Any) -> Dict[str, Any]:
+    return {k: f"{v}*" if k in (cortas or ()) else v for k, v in stats.items()}
+
+
+def _nota_muestra(cortas: Dict[str, str], stats: Dict[str, Any]) -> str:
+    """Pie de tabla con la muestra y la fiabilidad de cada celda marcada."""
+    detalle = [f"{k}: {txt}" for k, txt in (cortas or {}).items() if k in stats]
+    return f"{AVISO_MUESTRA} {' · '.join(detalle)}." if detalle else ""
+
+
 def preparar_vista(vista: Dict[str, Any], comp: Competicion) -> Dict[str, Any]:
     """Recorta la vista a lo que pinta el PDF y la pasa a formato español."""
     v = json.loads(json.dumps(vista, ensure_ascii=False))
+    muestras = v.pop("muestras", None)
     norm = comp.clave_normalizado
     for bloque in ("temporada", "carrera"):
         b = v.get(bloque) or {}
@@ -152,6 +198,14 @@ def preparar_vista(vista: Dict[str, Any], comp: Competicion) -> Dict[str, Any]:
     v["trayectoria"] = [_columnas(t, comp.col_trayectoria) for t in tray[: comp.max_trayectoria]]
     if len(tray) > comp.max_trayectoria:
         v["trayectoria_temporadas_totales"] = str(len(tray))
+    if comp.umbrales and muestras:
+        corta = _muestra_corta(muestras, v["trayectoria"], comp)
+        visibles = {**v["temporada"]["promedios"], **(v.get("avanzadas_oficiales") or {})}
+        corta["temporada"] = {k: t for k, t in corta["temporada"].items() if k in visibles}
+        corta["carrera"] = {
+            k: t for k, t in corta["carrera"].items() if k in v["carrera"]["promedios"]
+        }
+        v["muestra_corta"] = corta
     return _mapear_textos(_sin_vacios(v), formato_es, excluir=("foto",))
 
 
@@ -233,6 +287,14 @@ def construir_prompt(vista: Dict[str, Any], comp: Competicion) -> str:
     datos = {k: v for k, v in vista.items() if k not in ("foto", "alias")}
     m = comp.minutos_normalizacion
     norm = comp.clave_normalizado
+    regla_muestra = (
+        "\n10. Muestra corta: las métricas listadas en \"muestra_corta\" (el informe las marca con "
+        "asterisco) dicen más del azar que del jugador. Si citas una, di en la misma frase con "
+        "cuántos intentos, usos o minutos cuenta. No la presentes como fortaleza ni como debilidad "
+        "ni bases en ella una mejora o un declive."
+        if vista.get("muestra_corta")
+        else ""
+    )
     return f"""A partir de este JSON con datos REALES de un jugador de la {comp.nombre}, redacta el análisis en español de España. El JSON contiene exactamente las cifras que aparecen en las tablas del informe.
 
 === DATOS ===
@@ -271,7 +333,7 @@ REGLAS DE RIGOR (obligatorias, prevalecen sobre todo lo demás):
 6. Estilo de juego: no atribuyas rasgos (juego sin balón, tiro tras bote, bloqueo y continuación, liderazgo, físico…) que no se deduzcan directamente de un número del JSON, y sé coherente con la posición: un base con asistencias o AST% altos es un generador con balón, nunca un jugador "sin balón".
 7. En la tendencia de la trayectoria: di meseta, descenso o mejora según los números reales, no la narrativa amable. Un pico anterior seguido de valores menores es meseta o leve descenso, no "mejora".
 8. Si existe "nota_temporada", el jugador no tiene partidos en la temporada más reciente: no lo interpretes como rendimiento ni especules con la causa.
-9. Métricas calculadas: cada vez que cites un valor de "{norm}" o de un ratio "(calculado)", indícalo en la misma frase, p. ej. "16,6 puntos por {m} minutos (calculado)".
+9. Métricas calculadas: cada vez que cites un valor de "{norm}" o de un ratio "(calculado)", indícalo en la misma frase, p. ej. "16,6 puntos por {m} minutos (calculado)".{regla_muestra}
 
 ESTILO (obligatorio):
 - Decimales con coma y porcentajes con espacio: "11,2", "57,8 %". Nunca punto decimal.
@@ -425,6 +487,7 @@ def render_html(vista: Dict[str, Any], analisis: Dict[str, Any], comp: Competici
     etiqueta = temp.get("etiqueta", "")
     norm = comp.clave_normalizado
     m = comp.minutos_normalizacion
+    corta = vista.get("muestra_corta") or {}
 
     # ── Cabecera ──
     foto = vista.get("foto") or ""
@@ -461,10 +524,12 @@ def render_html(vista: Dict[str, Any], analisis: Dict[str, Any], comp: Competici
     # ── Métricas ──
     stats_html = h2("Métricas de rendimiento")
     if temp.get("promedios"):
-        cab, fila = _fila_stats(temp["promedios"], comp.col_promedios)
+        cortas = corta.get("temporada") or {}
+        cab, fila = _fila_stats(_marcar(temp["promedios"], cortas), comp.col_promedios)
         stats_html += tabla(
             f"Promedios por partido · {etiqueta}" if etiqueta else "Promedios por partido",
             [fila], cab, extra=_linea_rankings(temp.get("rankings_liga") or {}),
+            leyenda=_nota_muestra(cortas, temp["promedios"]),
         )
 
     periodos = [
@@ -488,16 +553,25 @@ def render_html(vista: Dict[str, Any], analisis: Dict[str, Any], comp: Competici
         )
 
     if carrera.get("promedios"):
-        cab, fila = _fila_stats(carrera["promedios"], comp.col_promedios)
-        stats_html += tabla(f"Promedios de carrera en la {comp.nombre}", [fila], cab)
+        cortas = corta.get("carrera") or {}
+        cab, fila = _fila_stats(_marcar(carrera["promedios"], cortas), comp.col_promedios)
+        stats_html += tabla(
+            f"Promedios de carrera en la {comp.nombre}", [fila], cab,
+            leyenda=_nota_muestra(cortas, carrera["promedios"]),
+        )
 
     avanz = vista.get("avanzadas_oficiales") or {}
     if avanz:
-        filas = [[k, v] for k, v in avanz.items()]
+        cortas = corta.get("temporada") or {}
+        filas = [[k, v] for k, v in _marcar(avanz, cortas).items()]
         cab = ["Métrica", "Valor"]
         if len(filas) > 6:
             filas, cab = _en_dos_columnas(filas), cab * 2
-        stats_html += tabla(comp.titulo_avanzadas, filas, cab, leyenda=comp.leyenda_avanzadas)
+        nota = _nota_muestra(cortas, avanz)
+        stats_html += tabla(
+            comp.titulo_avanzadas, filas, cab,
+            leyenda=f"{nota} {comp.leyenda_avanzadas}" if nota else comp.leyenda_avanzadas,
+        )
 
     trayectoria = vista.get("trayectoria") or []
     if len(trayectoria) >= 2:
@@ -506,9 +580,12 @@ def render_html(vista: Dict[str, Any], analisis: Dict[str, Any], comp: Competici
         total = vista.get("trayectoria_temporadas_totales")
         if total:
             titulo += f" (últimas {len(trayectoria)} de {total})"
+        por_temp = corta.get("trayectoria") or {}
+        filas = [_marcar(t, por_temp.get(t.get("Temporada"))) for t in trayectoria]
         stats_html += tabla(
-            titulo, [[t.get(k, "—") for k, _ in cols] for t in trayectoria],
+            titulo, [[t.get(k, "—") for k, _ in cols] for t in filas],
             [et for _, et in cols],
+            leyenda=AVISO_MUESTRA if por_temp else "",
         )
 
     records = vista.get("records") or {}
