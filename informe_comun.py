@@ -8,31 +8,30 @@ editarlo en uno, cópialo al otro y comprueba:
 
 Cada generador aporta solo lo propio de su fuente:
 
-  * un `Competicion` (textos, columnas y contexto de métricas);
+  * un `Competicion` (textos, columnas, métricas de liga y umbrales);
   * `construir_vista(player_data)`: los datos de su fuente con este esquema
 
         {
+          "ids":       {"liga": id del jugador en la referencia de liga},
           "jugador":   {"Nombre", "Posición", "Equipo", "Dorsal", …perfil},
-          "alias":     ["nombre legal", …],          # solo para filtrar similares
+          "alias":     ["nombre legal", …],
           "foto":      "https://…",
-          "temporada": {"etiqueta", "promedios", "rankings_liga",
-                        "per{N}_calculado", "ratios"},
-          "carrera":   {"promedios", "per{N}_calculado"},
-          "avanzadas_oficiales": {métrica: valor},
+          "temporada": {"etiqueta", "promedios", "rankings_liga"},
           "trayectoria": [{columna: valor}, …],       # más reciente primero
-          "records":   {métrica: {"valor", "partido"}},
+          "carrera":   {columna: valor},              # fila «Carrera» de la trayectoria
+          "tiro":      [{"tipo", "clave", "ref", "anotados", "intentados", "acierto"}],
+          "otros":     {etiqueta: valor},             # datos oficiales sin percentil
           "nota_temporada": "…",
           "muestras": {"temporada": {métrica: n}, "carrera": {métrica: n},
                        "trayectoria": [{métrica: n}, …]},   # opcional, ver `umbrales`
         }
 
-Todo lo demás es común. En particular, el LLM recibe exactamente los datos que
-pinta el PDF: nunca puede citar una cifra que el lector no encuentre en una tabla.
+Todo lo demás es común. El LLM recibe los datos que pinta el PDF y un verificador
+descarta cualquier frase con una cifra que no esté entre ellos.
 """
 
 from __future__ import annotations
 
-import html
 import json
 import logging
 import re
@@ -40,67 +39,42 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from weasyprint import HTML
-
+from informe_render import render_pdf
 from llm_client import ProviderConfig, generar_json
+from referencia import (
+    MIN_POR_PARTIDO,
+    Metrica,
+    Referencia,
+    contexto_liga,
+    medianas,
+    similares,
+)
 
 logger = logging.getLogger(__name__)
 
-# ─── Design tokens Basketmática (espejo de :root en global.css) ───────────────
-BG = "#F4EFE5"         # --bg
-SURFACE = "#FBF8F0"    # --surface
-LINE = "#E2D8C4"       # --line
-INK = "#221A10"        # --ink
-INK_SOFT = "#6E5E46"   # --ink-soft
-BRAND = "#583C14"      # --brand (espresso: titulares e identidad)
-ACCENT = "#1F8A74"     # --accent (teal: filetes, highlights de datos)
-ACCENT_600 = "#176B5A"
-SPOT = "#E8772E"       # --spot (uso puntual)
-COURT = "#1B140D"      # --court (cabeceras de tabla oscuras)
-COURT_INK = "#EFE8DA"  # --court-ink
-
-# FODA: teal = funciona · spot = potencial · rojo (único hex fuera de tokens,
-# candidato a --negative en global.css) = debilidades · ink-soft = contexto.
-FODA_FORTALEZAS = ACCENT
-FODA_OPORTUNIDADES = SPOT
-FODA_DEBILIDADES = "#A8442F"
-FODA_AMENAZAS = INK_SOFT
-
-FONT_BODY = "Georgia,'Times New Roman',serif"
-LOGO_URL = "https://basketmatica.wordpress.com/wp-content/uploads/2024/07/logo_basketmatica.png"
-
-# El razonamiento de gpt-oss-120b cuenta como salida y varía mucho entre llamadas
-# (medido: 1.500-4.200 tokens). Un límite justo corta el JSON; Groq no penaliza
-# pedir de más, solo cuenta lo que se genera.
-MAX_TOKENS_ANALISIS = 8000
+# El razonamiento cuenta como salida. Los free tier descuentan este tope del cupo
+# por minuto antes de generar, así que no conviene pedir de más.
+MAX_TOKENS_ANALISIS = 4000
 
 Columnas = List[Tuple[str, str]]  # (clave en la vista, etiqueta de la tabla)
-
-_HUECO = object()  # celda de relleno: se pinta vacía, no como "—"
 
 
 @dataclass(frozen=True)
 class Competicion:
-    nombre: str                  # "Liga Endesa" · "NBA"
-    fuente: str                  # pie del PDF
-    ambito_similares: str        # "la ACB y Europa" · "la NBA"
-    minutos_normalizacion: int   # 40 (FIBA) · 36 (NBA)
-    pj_minimo: int               # por debajo, la temporada no cuenta para tendencias
-    metricas_clave: str          # en qué se apoya el resumen
-    contexto_metricas: str       # viñetas del prompt propias de la fuente
-    col_promedios: Columnas
-    col_normalizado: Columnas
+    nombre: str  # "Liga Endesa" · "NBA"
+    fuente: str  # pie del PDF
+    minutos_normalizacion: int  # 40 (FIBA) · 36 (NBA)
+    pj_minimo: int  # por debajo, la temporada no cuenta para tendencias
+    contexto_metricas: str  # viñetas del prompt propias de la fuente
     col_trayectoria: Columnas
-    titulo_avanzadas: str
-    leyenda_avanzadas: str
-    leyenda_ratios: str
-    max_trayectoria: int = 12
+    cifras_clave: Tuple[
+        Tuple[str, str, str], ...
+    ]  # (en promedios, etiqueta, en referencia)
+    metricas_liga: Tuple[Metrica, ...]
+    serie_evolucion: Tuple[str, str]  # (columna de la trayectoria, título del gráfico)
     # métrica → (muestra con fiabilidad 0,5, unidad). Sin umbrales no se marca nada.
     umbrales: Optional[Dict[str, Tuple[float, str]]] = None
-
-    @property
-    def clave_normalizado(self) -> str:
-        return f"per{self.minutos_normalizacion}_calculado"
+    max_trayectoria: int = 8
 
 
 # ─── Formato español ──────────────────────────────────────────────────────────
@@ -115,14 +89,18 @@ def formato_es(texto: str) -> str:
     return _PORCENTAJE.sub(" %", _DECIMAL_PUNTO.sub(",", texto))
 
 
-def _mapear_textos(obj: Any, fn: Callable[[str], str], excluir: Tuple[str, ...] = ()) -> Any:
+def _mapear_textos(
+    obj: Any, fn: Callable[[str], str], excluir: Tuple[str, ...] = ()
+) -> Any:
     if isinstance(obj, str):
         return fn(obj)
     if isinstance(obj, list):
         return [_mapear_textos(x, fn, excluir) for x in obj]
     if isinstance(obj, dict):
         return {
-            k: v if (k in excluir or str(k).startswith("_")) else _mapear_textos(v, fn, excluir)
+            k: v
+            if (k in excluir or str(k).startswith("_"))
+            else _mapear_textos(v, fn, excluir)
             for k, v in obj.items()
         }
     return obj
@@ -131,22 +109,29 @@ def _mapear_textos(obj: Any, fn: Callable[[str], str], excluir: Tuple[str, ...] 
 def _sin_vacios(obj: Any) -> Any:
     if isinstance(obj, dict):
         limpio = {k: _sin_vacios(v) for k, v in obj.items()}
-        return {k: v for k, v in limpio.items() if v not in _VACIOS and v != {} and v != []}
+        return {
+            k: v for k, v in limpio.items() if v not in _VACIOS and v != {} and v != []
+        }
     if isinstance(obj, list):
-        return [x for x in (_sin_vacios(v) for v in obj) if x not in _VACIOS and x != {}]
+        return [
+            x for x in (_sin_vacios(v) for v in obj) if x not in _VACIOS and x != {}
+        ]
     if isinstance(obj, (int, float)):
         return str(obj)
     return obj
 
 
-def _columnas(stats: Optional[Dict[str, Any]], cols: Columnas) -> Dict[str, Any]:
+def _columnas(stats: Optional[Dict[str, Any]], claves: List[str]) -> Dict[str, Any]:
     stats = stats or {}
-    return {k: stats[k] for k, _ in cols if stats.get(k) not in _VACIOS}
+    return {k: stats[k] for k in claves if stats.get(k) not in _VACIOS}
+
+
+def temporada_corta(etiqueta: str) -> str:
+    """'2026-27' → '26-27', como la trayectoria."""
+    return etiqueta[2:] if re.match(r"^\d{4}-\d{2}$", etiqueta or "") else etiqueta
 
 
 # ─── Muestra corta ────────────────────────────────────────────────────────────
-
-AVISO_MUESTRA = "* Muestra corta: pesa más el azar que el jugador (fiabilidad inferior a 0,5)."
 
 
 def _cortas(muestras: Optional[Dict[str, float]], comp: Competicion) -> Dict[str, str]:
@@ -154,58 +139,128 @@ def _cortas(muestras: Optional[Dict[str, float]], comp: Competicion) -> Dict[str
     out = {}
     for metrica, n in (muestras or {}).items():
         m, unidad = (comp.umbrales or {}).get(metrica, (0, ""))
-        fiabilidad = round(n / (n + m), 2) if m else 1  # redondeada: es la que lee el usuario
+        fiabilidad = (
+            round(n / (n + m), 2) if m else 1
+        )  # redondeada: es la que lee el usuario
         if fiabilidad < 0.5:
-            out[metrica] = f"{n:.0f} {unidad}, fiabilidad {fiabilidad:.2f}".replace(".", ",")
+            out[metrica] = f"{n:.0f} {unidad}, fiabilidad {fiabilidad:.2f}".replace(
+                ".", ","
+            )
     return out
 
 
-def _muestra_corta(
-    muestras: Dict[str, Any], trayectoria: List[Dict[str, Any]], comp: Competicion
+# ─── Vista del informe ────────────────────────────────────────────────────────
+
+
+class SinEstadisticas(ValueError):
+    """La fuente no ha dado ninguna estadística del jugador: no hay informe que hacer."""
+
+
+def _alcance(liga: Dict[str, Any], comp: Competicion, etiqueta: str) -> str:
+    texto = (
+        f"{liga['comparados']} jugadores de la {comp.nombre} {etiqueta} con al menos "
+        f"{MIN_POR_PARTIDO} minutos por partido de su equipo"
+    )
+    if liga.get("jornada"):
+        fases = "liga regular y playoffs" if liga.get("playoffs") else "liga regular"
+        texto += f" · {fases}, hasta la jornada {liga['jornada']}"
+    return texto
+
+
+def preparar_vista(
+    vista: Dict[str, Any], comp: Competicion, ref: Optional[Referencia] = None
 ) -> Dict[str, Any]:
-    """Solo lo que el informe marca con asterisco. En la trayectoria, por temporada."""
-    filas = {
-        t.get("Temporada"): [k for k, _ in comp.col_trayectoria if k in _cortas(m, comp)]
-        for t, m in zip(trayectoria, muestras.get("trayectoria") or [])
-    }
-    return {
-        "temporada": _cortas(muestras.get("temporada"), comp),
-        "carrera": _cortas(muestras.get("carrera"), comp),
-        "trayectoria": filas,
-    }
-
-
-def _marcar(stats: Dict[str, Any], cortas: Any) -> Dict[str, Any]:
-    return {k: f"{v}*" if k in (cortas or ()) else v for k, v in stats.items()}
-
-
-def _nota_muestra(cortas: Dict[str, str], stats: Dict[str, Any]) -> str:
-    """Pie de tabla con la muestra y la fiabilidad de cada celda marcada."""
-    detalle = [f"{k}: {txt}" for k, txt in (cortas or {}).items() if k in stats]
-    return f"{AVISO_MUESTRA} {' · '.join(detalle)}." if detalle else ""
-
-
-def preparar_vista(vista: Dict[str, Any], comp: Competicion) -> Dict[str, Any]:
-    """Recorta la vista a lo que pinta el PDF y la pasa a formato español."""
+    """Recorta la vista a lo que pinta el PDF, le añade la liga y la pasa a formato español."""
     v = json.loads(json.dumps(vista, ensure_ascii=False))
-    muestras = v.pop("muestras", None)
-    norm = comp.clave_normalizado
-    for bloque in ("temporada", "carrera"):
-        b = v.get(bloque) or {}
-        b["promedios"] = _columnas(b.get("promedios"), comp.col_promedios)
-        b[norm] = _columnas(b.get(norm), comp.col_normalizado)
-    tray = v.get("trayectoria") or []
-    v["trayectoria"] = [_columnas(t, comp.col_trayectoria) for t in tray[: comp.max_trayectoria]]
-    if len(tray) > comp.max_trayectoria:
-        v["trayectoria_temporadas_totales"] = str(len(tray))
-    if comp.umbrales and muestras:
-        corta = _muestra_corta(muestras, v["trayectoria"], comp)
-        visibles = {**v["temporada"]["promedios"], **(v.get("avanzadas_oficiales") or {})}
-        corta["temporada"] = {k: t for k, t in corta["temporada"].items() if k in visibles}
-        corta["carrera"] = {
-            k: t for k, t in corta["carrera"].items() if k in v["carrera"]["promedios"]
+    ident = str((v.pop("ids", None) or {}).get("liga") or "")
+    muestras = v.pop("muestras", None) or {}
+    nombre = (v.get("jugador") or {}).get("Nombre") or ""
+    temporada = v.get("temporada") or {}
+    if not v.get("trayectoria") and not _columnas(
+        temporada.get("promedios"), [k for k, _, _ in comp.cifras_clave]
+    ):
+        raise SinEstadisticas(
+            f"No hay estadísticas disponibles de {nombre or 'este jugador'} ahora mismo. "
+            "Vuelve a intentarlo en unos minutos."
+        )
+    etiqueta = temporada.get("etiqueta", "")
+
+    liga = None
+    if ref:
+        cifras = [(et, clave_ref) for _, et, clave_ref in comp.cifras_clave]
+        liga = contexto_liga(
+            ref, etiqueta, ident, nombre, comp.metricas_liga, cifras,
+            comp.umbrales, comp.minutos_normalizacion,
+        )  # fmt: skip
+
+    promedios = temporada.get("promedios") or {}
+    temporada["promedios"] = _columnas(promedios, [k for k, _, _ in comp.cifras_clave])
+    temporada.pop("ratios", None)
+
+    claves_tray = [k for k, _ in comp.col_trayectoria]
+    trayectoria = v.get("trayectoria") or []
+    total = len(trayectoria)
+    v["trayectoria"] = [
+        _columnas(t, claves_tray) for t in trayectoria[: comp.max_trayectoria]
+    ]
+    if total > comp.max_trayectoria:
+        v["trayectoria_temporadas_totales"] = str(total)
+    v["carrera"] = _columnas(v.get("carrera"), claves_tray)
+
+    corta_tray: Dict[str, List[str]] = {}
+    for t, m in zip(v["trayectoria"], muestras.get("trayectoria") or []):
+        marcadas = [k for k in claves_tray if k in _cortas(m, comp) and k in t]
+        if marcadas:
+            corta_tray[t.get("Temporada", "")] = marcadas
+    corta_carrera = [
+        k for k in claves_tray if k in _cortas(muestras.get("carrera"), comp)
+    ]
+    if corta_tray or corta_carrera:
+        v["muestra_corta"] = {"trayectoria": corta_tray, "carrera": corta_carrera}
+
+    cortas_temporada = _cortas(muestras.get("temporada"), comp)
+    tiro_liga = (liga or {}).get("tiro") or {}
+    for fila in v.get("tiro") or []:
+        fila.update(tiro_liga.get(fila.pop("ref", ""), {}))
+        clave = fila.pop("clave", "")
+        if clave in cortas_temporada:
+            fila["muestra_corta"] = cortas_temporada[clave]
+
+    if liga:
+        # La TS% de la temporada de referencia sale de los totales, no de promedios
+        # redondeados, siempre que la referencia esté al día.
+        actual = v["trayectoria"][0] if v["trayectoria"] else {}
+        pj = str(actual.get("PJ", actual.get("Partidos", "")))
+        if liga["ts"] and actual.get("Temporada") == temporada_corta(etiqueta):
+            if pj == str(liga["partidos"]):
+                actual["TS%"] = liga["ts"]
+        bloque = {
+            "alcance": _alcance(liga, comp, etiqueta),
+            "cifras": liga["cifras"],
+            "metricas": liga["metricas"],
         }
-        v["muestra_corta"] = corta
+        partidos_ficha = str(promedios.get("Partidos", ""))
+        if partidos_ficha.isdigit() and int(partidos_ficha) != int(liga["partidos"]):
+            bloque["desfase"] = (
+                f"El perfil de liga recoge {liga['partidos']} partidos del jugador; "
+                f"la ficha oficial, {partidos_ficha}."
+            )
+        if not liga["califica"]:
+            bloque["aviso"] = (
+                "No llega al mínimo de minutos para compararse: los percentiles son orientativos."
+            )
+        v["frente_a_la_liga"] = bloque
+
+        temporadas = {t.get("Temporada") for t in v["trayectoria"]}
+        v["mediana_ts_liga"] = {
+            temporada_corta(t): f"{x:.1f}%"
+            for t, x in sorted(medianas(ref, "ts").items())
+            if temporada_corta(t) in temporadas
+        }
+        v["similares"] = similares(
+            ref, etiqueta, ident, nombre, minutos=comp.minutos_normalizacion
+        )
+
     return _mapear_textos(_sin_vacios(v), formato_es, excluir=("foto",))
 
 
@@ -233,6 +288,9 @@ _TERMINOS: List[Tuple[str, str]] = [
     (r"por juego", "por partido"),
     (r"un centro", "un pívot"),
     (r"centro con", "pívot con"),
+    # Nombres de campos del JSON que algún modelo copia tal cual.
+    (r"muestra_corta", "muestra corta"),
+    (r"sin_juicio", "sin juicio"),
 ]
 _TERMINOS_RE = [(re.compile(rf"\b{p}\b", re.IGNORECASE), r) for p, r in _TERMINOS]
 
@@ -240,422 +298,355 @@ _TERMINOS_RE = [(re.compile(rf"\b{p}\b", re.IGNORECASE), r) for p, r in _TERMINO
 def _reemplazo(destino: str) -> Callable[[re.Match], str]:
     def fn(m: re.Match) -> str:
         return destino[0].upper() + destino[1:] if m.group(0)[0].isupper() else destino
+
     return fn
 
 
+# Guiones y espacios Unicode que meten algunos modelos (la fuente no siempre los tiene).
+_UNICODE = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u00a0": " ",
+        "\u2009": " ",
+        "\u202f": " ",
+    }
+)
+
+
 def normalizar_texto_ia(texto: str) -> str:
-    texto = formato_es(texto)
+    texto = formato_es(texto.translate(_UNICODE))
     for patron, destino in _TERMINOS_RE:
         texto = patron.sub(_reemplazo(destino), texto)
     return texto
 
 
-def _tokens_nombre(nombre: str) -> set:
-    s = unicodedata.normalize("NFKD", re.sub(r"\(.*?\)", "", nombre or ""))
-    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
-    return set(re.sub(r"[^a-z]+", " ", s).split())
+# ─── Verificador: ninguna cifra que no esté en los datos ──────────────────────
+
+_NUMERO_RE = re.compile(r"\d+(?:[.,]\d+)?")
+_TEMPORADA_RE = re.compile(
+    r"(?<!\d)(?<!\d[,.])(?:19|20)?(\d{2})[-/](\d{2})(?!\d|[,.]\d)"
+)
+_FRASE_RE = re.compile(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÑ¿¡])")
 
 
-def filtrar_similares(similares: Any, nombres_jugador: List[str]) -> List[Dict[str, str]]:
-    """Quita al propio jugador ('Facundo Campazzo (versión 2015-16)', 'Walter Tavares')."""
-    propios = [_tokens_nombre(n) for n in nombres_jugador if n]
-    out = []
-    for s in similares if isinstance(similares, list) else []:
-        if not isinstance(s, dict):
-            continue
-        t = _tokens_nombre(str(s.get("nombre", "")))
-        if t and any(t <= p or len(t & p) >= 2 for p in propios):
-            logger.info("Similar descartado por ser el propio jugador: %s", s.get("nombre"))
-            continue
-        out.append(s)
-    return out
+def _numero(s: str) -> float:
+    return float(s.replace(",", "."))
+
+
+def _temporada(m: re.Match) -> str:
+    """'23-24' si el par de números es una temporada; '' si es otra cosa (p. ej. 10-12)."""
+    a, b = m.group(1), m.group(2)
+    return f"{a}-{b}" if int(b) == (int(a) + 1) % 100 else ""
+
+
+def cifras_permitidas(datos: Dict[str, Any], comp: Competicion) -> Tuple[set, set]:
+    """(números, temporadas) que aparecen en los datos que recibe el modelo."""
+    crudo = json.dumps(datos, ensure_ascii=False)
+    temporadas = {t for m in _TEMPORADA_RE.finditer(crudo) if (t := _temporada(m))}
+    sin_temporadas = _TEMPORADA_RE.sub(
+        lambda m: "" if _temporada(m) else m.group(0), crudo
+    )
+    numeros = {_numero(n) for n in _NUMERO_RE.findall(sin_temporadas)}
+    # Contar («tres», «top 5») y las constantes de las propias métricas.
+    numeros |= {1.0, 2.0, 3.0, 4.0, 5.0, 100.0, float(comp.minutos_normalizacion)}
+    numeros |= {float(comp.pj_minimo), float(MIN_POR_PARTIDO)}
+    return numeros, temporadas
+
+
+def _verificable(texto: str, numeros: set, temporadas: set) -> bool:
+    for m in _TEMPORADA_RE.finditer(texto):
+        if (t := _temporada(m)) and t not in temporadas:
+            return False
+    resto = _TEMPORADA_RE.sub(lambda m: "" if _temporada(m) else m.group(0), texto)
+    return all(_numero(n) in numeros for n in _NUMERO_RE.findall(resto))
+
+
+_TIRO_RE = {
+    "Tiros de 2": r"tiros? de (?:2|dos)\b|%2P",
+    "Triples": r"\btriples?\b(?!-)|%3P",
+    "Tiros libres": r"tiros? libres?|%TL",
+}
+
+
+def _sin_juicio(datos: Dict[str, Any]) -> Optional[re.Pattern]:
+    """Lo que no puede salir como fortaleza ni debilidad: estilo y muestra corta."""
+    liga = datos.get("frente_a_la_liga") or {}
+    patrones = [
+        rf"(?<![\w/]){re.escape(m['metrica'])}(?![\w/])"
+        for grupo in ("estilo", "sin_juicio", "propio_de_su_posicion")
+        for m in liga.get(grupo) or []
+    ]
+    patrones += [
+        _TIRO_RE[t["tipo"]] for t in datos.get("tiro") or [] if "muestra_corta" in t
+    ]
+    return re.compile("|".join(patrones), re.IGNORECASE) if patrones else None
+
+
+# «bajo uso», «su uso del balón es alto»… en una misma cláusula.
+def _uso_re(adjetivos: str) -> str:
+    return (
+        rf"\b(?:{adjetivos}) (?:volumen de )?uso\b|"
+        rf"\b(?:uso|USG%)(?![^.,;(]*\bno\b)[^.,;(]{{0,30}}\b(?:{adjetivos})\b"
+    )
+
+
+# De esto no hay datos: cualquier mención es invención.
+_FUERA_DE_LOS_DATOS = r"\b(?:lesi[oó]n|lesiones|lesionad[oa]|vestuario|contrato|titularidad|titular|suplente|suplencia)\b"
+
+# Nivel de uso frente a la liga → formas de describirlo que lo contradicen.
+_USO_ALTO = _uso_re("alto|gran|elevado|mucho")
+_USO_BAJO = _uso_re("bajo|poco|escaso|limitado|reducido")
+_USO_CONTRARIO = {
+    "muy alto": [_USO_BAJO],
+    "alto": [_USO_BAJO],
+    "medio": [_uso_re("bajo|escaso"), _uso_re("alto|elevado")],
+    "bajo": [_USO_ALTO],
+}
+
+
+def _contradicciones(datos: Dict[str, Any]) -> re.Pattern:
+    """
+    Errores de lectura que se pueden detectar sin entender la frase: llamar bajo a
+    un uso alto (o al revés) y atribuir percentil a una métrica sin juicio.
+    """
+    liga = datos.get("frente_a_la_liga") or {}
+    patrones = [_FUERA_DE_LOS_DATOS]
+    patrones += [
+        rf"(?<![\w/]){re.escape(m['metrica'])}[^.;)]{{0,25}}\bpercentil\b"
+        for m in liga.get("sin_juicio") or []
+    ]
+    for m in liga.get("estilo") or []:
+        if m.get("metrica") == "USG%":
+            patrones += _USO_CONTRARIO.get(m.get("nivel", ""), [])
+    return re.compile("|".join(patrones), re.IGNORECASE)
+
+
+def verificar(
+    analisis: Dict[str, Any], datos: Dict[str, Any], comp: Competicion
+) -> Dict[str, Any]:
+    """
+    Quita las frases y puntos con cifras que no están en los datos, y las
+    fortalezas o debilidades sobre métricas que no admiten juicio. `ValueError` si
+    lo que queda no sirve (el cliente LLM pasa entonces al siguiente modelo).
+    """
+    numeros, temporadas = cifras_permitidas(datos, comp)
+    contradiccion = _contradicciones(datos)
+    descartes = 0
+
+    def valida(texto: str) -> bool:
+        if contradiccion.search(texto):
+            return False
+        return _verificable(texto, numeros, temporadas)
+
+    def frases(texto: Any) -> str:
+        nonlocal descartes
+        partes = _FRASE_RE.split(str(texto or "").strip())
+        buenas = [f for f in partes if valida(f)]
+        descartes += len(partes) - len(buenas)
+        return " ".join(buenas)
+
+    def puntos(lista: Any) -> List[str]:
+        nonlocal descartes
+        textos = (
+            [str(p).strip() for p in lista if str(p).strip()]
+            if isinstance(lista, list)
+            else []
+        )
+        buenos = [p for p in textos if valida(p)]
+        descartes += len(textos) - len(buenos)
+        return buenos
+
+    limpio = {k: v for k, v in analisis.items() if str(k).startswith("_")}
+    titular = str(analisis.get("titular") or "").strip()
+    limpio["titular"] = titular if valida(titular) else ""
+    limpio["resumen"] = frases(analisis.get("resumen"))
+    limpio["rol"] = frases(analisis.get("rol"))
+    prohibido = _sin_juicio(datos)
+    for bloque in ("fortalezas", "debilidades", "que_vigilar"):
+        lista = puntos(analisis.get(bloque))
+        if prohibido and bloque != "que_vigilar":
+            admitidos = [p for p in lista if not prohibido.search(p)]
+            descartes += len(lista) - len(admitidos)
+            lista = admitidos
+        limpio[bloque] = lista[:3]
+
+    if descartes:
+        logger.warning("Verificador: %d frases o puntos descartados", descartes)
+    if len(limpio["resumen"].split()) < 40:
+        raise ValueError("resumen vacío o sin cifras verificables")
+    liga = datos.get("frente_a_la_liga") or {}
+    hay_materia = liga.get("puntos_fuertes") or liga.get("puntos_debiles")
+    if hay_materia and not limpio["fortalezas"] and not limpio["debilidades"]:
+        raise ValueError("sin fortalezas ni debilidades verificables")
+    return limpio
 
 
 # ─── Prompt ───────────────────────────────────────────────────────────────────
 
+_TEXTO = {"type": "string"}
+_LISTA = {"type": "array", "items": {"type": "string"}}
+_CAMPOS = {
+    "titular": _TEXTO,
+    "resumen": _TEXTO,
+    "fortalezas": _LISTA,
+    "debilidades": _LISTA,
+    "que_vigilar": _LISTA,
+    "rol": _TEXTO,
+}
+ESQUEMA_INFORME = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": list(_CAMPOS),
+    "properties": _CAMPOS,
+}
 
-def _system(comp: Competicion) -> str:
-    return (
-        "Eres un analista profesional de baloncesto especializado en estadística "
-        f"avanzada y scouting de la {comp.nombre}. Escribes en español de España "
-        "para Basketmática: registro sobrio y técnico, sin épica. Respondes SIEMPRE "
-        "con un único objeto JSON válido, sin Markdown."
-    )
 
-
-def construir_prompt(vista: Dict[str, Any], comp: Competicion) -> str:
-    datos = {k: v for k, v in vista.items() if k not in ("foto", "alias")}
+def construir_sistema(comp: Competicion) -> str:
+    """Instrucciones fijas por competición: van delante para aprovechar la caché de prompt."""
     m = comp.minutos_normalizacion
-    norm = comp.clave_normalizado
-    regla_muestra = (
-        "\n10. Muestra corta: las métricas listadas en \"muestra_corta\" (el informe las marca con "
-        "asterisco) dicen más del azar que del jugador. Si citas una, di en la misma frase con "
-        "cuántos intentos, usos o minutos cuenta. No la presentes como fortaleza ni como debilidad "
-        "ni bases en ella una mejora o un declive."
-        if vista.get("muestra_corta")
-        else ""
-    )
-    return f"""A partir de este JSON con datos REALES de un jugador de la {comp.nombre}, redacta el análisis en español de España. El JSON contiene exactamente las cifras que aparecen en las tablas del informe.
+    return f"""Eres un analista profesional de baloncesto especializado en estadística avanzada y scouting de la {comp.nombre}. Escribes en español de España para Basketmática: registro sobrio y técnico, sin épica. Respondes SIEMPRE con un único objeto JSON válido, sin Markdown.
 
-=== DATOS ===
-{json.dumps(datos, ensure_ascii=False)}
-=============
+El usuario te da un JSON con datos REALES de un jugador. Son las cifras que pinta el informe; tú escribes la lectura de scouting.
 
-CONTEXTO DE MÉTRICAS (para interpretar, NO para inventar valores):
-- "temporada" es la temporada de referencia del informe (ver "etiqueta"); "carrera" son sus promedios de toda la carrera en la {comp.nombre}.
-- "{norm}" es la normalización a {m} minutos (valor por partido × {m} ÷ minutos por partido), CALCULADA por Basketmática a partir de datos oficiales.
-- En "ratios", las métricas marcadas "(calculado)" las calcula Basketmática; el resto son datos oficiales.
+CÓMO LEER LOS DATOS
+- "temporada" es la de referencia del informe (ver "etiqueta") y "promedios" son por partido.
+- "frente_a_la_liga" ya clasifica al jugador frente al resto de la liga (percentil de 1 a 99): "puntos_fuertes", "puntos_debiles", "en_la_media", "estilo" (cómo juega: ni bueno ni malo), "propio_de_su_posicion" (bajo frente a la liga, pero esperable en su puesto) y "sin_juicio" (muestra insuficiente). Puntos/{m}: puntos por {m} minutos.
+- "tiro": reparto del lanzamiento, con percentil y mediana de la liga en el acierto y "puntos_pct", el porcentaje de sus puntos que llega por esa vía.
+- "trayectoria" es la serie temporada a temporada (más reciente primero) y "carrera" su resumen.
 {comp.contexto_metricas}
-- Definiciones (las mismas que la leyenda del informe): {comp.leyenda_avanzadas} {comp.leyenda_ratios}
 
-Devuelve EXACTAMENTE este esquema JSON (sin campos extra, sin Markdown):
+ESQUEMA (todos los campos, ninguno más)
 {{
-  "resumen_desempeno": "Párrafo de 110-160 palabras. Compara temporada vs carrera si ambas existen. Apóyate en {comp.metricas_clave}. Cita números concretos del JSON y usa la trayectoria para señalar la tendencia (mejora, meseta o declive) con temporadas concretas.",
-  "foda": {{
-    "fortalezas": ["2-3 puntos, máx. 25 palabras cada uno"],
-    "oportunidades": ["2-3 puntos"],
-    "debilidades": ["2-3 puntos"],
-    "amenazas": ["2-3 puntos"]
-  }},
-  "proyeccion": "Párrafo de 80-100 palabras sobre rol y sostenibilidad, coherente con la edad y los datos. Si la edad no consta en el JSON, no la menciones.",
-  "similares": [
-    {{"nombre": "Jugador de perfil ESTADÍSTICO comparable (NUNCA el propio jugador ni una versión anterior de él), prioriza trayectoria en {comp.ambito_similares}", "razon": "justificación técnica de una línea basada en el perfil del jugador analizado, sin cifras del jugador comparado (no están en el JSON); preséntalo como perfil comparable, no equivalencia de nivel"}},
-    {{"nombre": "...", "razon": "..."}}
-  ]
+  "titular": "una frase de máximo 16 palabras, sin el nombre, que diga qué tipo de jugador es y en qué momento está",
+  "resumen": "90-120 palabras: qué hace, con qué eficiencia y hacia dónde va frente a su trayectoria",
+  "fortalezas": ["hasta 3 frases de máximo 22 palabras: qué hace bien en la pista y, entre paréntesis, la cifra que lo prueba"],
+  "debilidades": ["hasta 3 frases con el mismo formato"],
+  "que_vigilar": ["2 o 3 frases sobre tendencias, muestras cortas o cambios de rol, diciendo por qué pueden cambiar la lectura"],
+  "rol": "40-60 palabras sobre el rol que describen los datos y si parece sostenible"
 }}
 
-REGLAS DE RIGOR (obligatorias, prevalecen sobre todo lo demás):
-1. Compara SOLO pares de valores que estén AMBOS en el JSON y sean la MISMA métrica (TS% con TS%, nunca TS% con %TL). Si el homólogo de carrera de una métrica no existe, NO compares: describe el valor en solitario. Prohibido citar cualquier número que no aparezca literalmente en el JSON.
-2. Direccionalidad: TOV%, Pérdidas y "Pérdidas/partido" significan mejor cuanto MÁS BAJOS. TS%, eFG%, AST%, %TC, %2P, %3P, %TL, AST/BP y AST/TO significan mejor cuanto más altos. Un TOV% bajo (<13) en un exterior con AST% alto es seguridad de balón de élite: FORTALEZA, jamás debilidad.
-3. Ancla todo juicio de nivel ("élite", "top", "pobre") en "rankings_liga" si existe; sin ranking que lo respalde, describe el dato sin calificarlo.
-4. Temporadas con PJ < {comp.pj_minimo} son muestra no significativa: exclúyelas de tendencias y no cites sus porcentajes.
-5. Prohibido mencionar defensa, lesiones, contratos, vestuario o minutos futuros si el JSON no contiene un dato que lo respalde, y prohibidas las predicciones numéricas (puntos, minutos o porcentajes futuros). Cada punto del FODA debe citar al menos un número del JSON.
-6. Estilo de juego: no atribuyas rasgos (juego sin balón, tiro tras bote, bloqueo y continuación, liderazgo, físico…) que no se deduzcan directamente de un número del JSON, y sé coherente con la posición: un base con asistencias o AST% altos es un generador con balón, nunca un jugador "sin balón".
-7. En la tendencia de la trayectoria: di meseta, descenso o mejora según los números reales, no la narrativa amable. Un pico anterior seguido de valores menores es meseta o leve descenso, no "mejora".
-8. Si existe "nota_temporada", el jugador no tiene partidos en la temporada más reciente: no lo interpretes como rendimiento ni especules con la causa.
-9. Métricas calculadas: cada vez que cites un valor de "{norm}" o de un ratio "(calculado)", indícalo en la misma frase, p. ej. "16,6 puntos por {m} minutos (calculado)".{regla_muestra}
+REGLAS DE RIGOR (obligatorias, prevalecen sobre todo lo demás)
+1. Cita solo cifras que aparezcan literalmente en el JSON. No calcules diferencias, medias, sumas ni redondeos: se descartará cualquier frase con una cifra que no esté.
+2. "fortalezas" sale SOLO de "puntos_fuertes" (o de un acierto de "tiro" con percentil 65 o más) y "debilidades" SOLO de "puntos_debiles" (o de un percentil de tiro por debajo de 35). Si no hay material, devuelve la lista vacía. Lo de "en_la_media" no es ni una cosa ni la otra.
+3. Lo de "estilo" sirve para describir en "resumen" y "rol", nunca como fortaleza o debilidad. Si dices que un volumen o un uso es alto o bajo, tiene que coincidir con su "nivel": no te fíes de tu idea de qué cifra es alta.
+4. En TOV% el percentil ya está invertido: percentil alto significa que pierde pocos balones.
+5. Muestra corta: lo de "sin_juicio", y todo valor con "muestra_corta", dice más del azar que del jugador. No lo califiques; si lo citas, di en la misma frase con cuántos intentos, usos o minutos cuenta. Va bien en "que_vigilar". Si existe "aviso", dilo y no califiques nada.
+6. Temporadas con menos de {comp.pj_minimo} partidos no son significativas: fuera de las tendencias.
+7. Tendencia según los números reales. Un pico anterior seguido de valores menores es meseta o descenso, no mejora.
+8. Si existe "nota_temporada", el jugador no ha jugado en la temporada más reciente: no especules con la causa.
+9. Prohibido hablar de lesiones, contratos, vestuario, titularidad o suplencia, hacer predicciones numéricas y atribuir rasgos que no salen de un número (bloqueo directo, liderazgo, físico, tiro tras bote…). De defensa solo puedes citar robos y tapones, como lo que son.
+10. Coherencia con la posición: un base con AST% alto es un generador con balón.
 
-ESTILO (obligatorio):
-- Decimales con coma y porcentajes con espacio: "11,2", "57,8 %". Nunca punto decimal.
+ESTILO
+- Frases de baloncesto, no listas de métricas: «Genera mucho para sus compañeros (AST% …)», no «AST% … percentil …».
+- «percentil 80», nunca «el 80 percentil».
+- Decimales con coma y porcentajes con espacio: "11,2", "57,8 %".
 - Posiciones: base, escolta, alero, ala-pívot, pívot; "exterior" e "interior" para agrupar. Nunca "guardia", "armador", "delantero" ni "centro".
-- Vocabulario: banquillo (no banca), pista (no cancha), mate (no clavada), tapón, recuperación, pérdida, triple, partido (no juego), "por partido".
-- %TL es el porcentaje de acierto en tiros libres; FTr es tiros libres intentados por tiro de campo. No llames "tasa" al %TL."""
+- Vocabulario: banquillo (no banca), pista (no cancha), mate (no clavada), tapón, recuperación, pérdida, triple, partido (no juego).
+- %TL es el acierto en tiros libres; FTr es tiros libres intentados por tiro de campo."""
+
+
+# Se compara con toda la liga: lo propio de una posición no cuenta como debilidad.
+_PROPIO_DE_LA_POSICION = (
+    (("Base", "Escolta", "Base / escolta"), ("ORB%", "DRB%", "REB%", "BLK%")),
+    (("Pívot", "Pívot / ala-pívot", "Ala-pívot / pívot"), ("AST%", "STL%")),
+)
+
+
+def _clasificar(liga: Dict[str, Any], posicion: str) -> Dict[str, Any]:
+    """
+    Reparte las métricas antes de dárselas al modelo: qué puede llamar fortaleza o
+    debilidad lo decide la liga, no él. Lo que no admite juicio va sin percentil.
+    """
+    claves = (
+        "puntos_fuertes", "puntos_debiles", "en_la_media", "estilo", "propio_de_su_posicion",
+        "sin_juicio",
+    )  # fmt: skip
+    grupos: Dict[str, List[Dict[str, Any]]] = {k: [] for k in claves}
+    esperable = next((m for pos, m in _PROPIO_DE_LA_POSICION if posicion in pos), ())
+    orientativo = "aviso" in liga
+    for m in liga.get("metricas") or []:
+        item = {
+            k: m[k]
+            for k in ("metrica", "valor", "percentil", "nivel", "muestra_corta")
+            if k in m
+        }
+        if orientativo or "muestra_corta" in m:
+            item.pop("percentil", None)
+            item.pop("nivel", None)
+            grupos["sin_juicio"].append(item)
+        elif m.get("tipo") == "estilo":
+            grupos["estilo"].append(item)
+        else:
+            p = int(m["percentil"])
+            destino = (
+                "puntos_fuertes"
+                if p >= 65
+                else "puntos_debiles"
+                if p < 35
+                else "en_la_media"
+            )
+            if destino == "puntos_debiles" and m["metrica"] in esperable:
+                destino = "propio_de_su_posicion"
+            # El grupo ya es el juicio. «nivel bajo» en TOV% se leería justo al revés.
+            item.pop("nivel", None)
+            if m["metrica"] == "TOV%" and destino != "en_la_media":
+                item["lectura"] = f"pierde {'pocos' if p >= 65 else 'muchos'} balones"
+            grupos[destino].append(item)
+    out = {k: liga[k] for k in ("alcance", "aviso", "desfase") if k in liga}
+    out.update({k: v for k, v in grupos.items() if v})
+    return out
+
+
+def datos_para_ia(vista: Dict[str, Any]) -> Dict[str, Any]:
+    excluidos = ("foto", "alias", "similares")
+    datos = json.loads(
+        json.dumps({k: v for k, v in vista.items() if k not in excluidos})
+    )
+    liga = datos.get("frente_a_la_liga")
+    if liga:
+        posicion = (datos.get("jugador") or {}).get("Posición", "")
+        datos["frente_a_la_liga"] = _clasificar(liga, posicion)
+        for t in datos.get("tiro") or []:
+            if "aviso" in liga or "muestra_corta" in t:
+                t.pop("percentil", None)
+    return datos
 
 
 def generar_analisis(
     vista: Dict[str, Any], comp: Competicion, proveedores: List[ProviderConfig]
 ) -> Dict[str, Any]:
-    analisis = generar_json(
-        construir_prompt(vista, comp),
+    datos = datos_para_ia(vista)
+
+    def validar(analisis: Dict[str, Any]) -> Dict[str, Any]:
+        return verificar(_mapear_textos(analisis, normalizar_texto_ia), datos, comp)
+
+    return generar_json(
+        "DATOS:\n" + json.dumps(datos, ensure_ascii=False),
         proveedores,
-        system=_system(comp),
+        system=construir_sistema(comp),
         max_tokens=MAX_TOKENS_ANALISIS,
+        esquema=ESQUEMA_INFORME,
+        validar=validar,
     )
-    analisis = _mapear_textos(analisis, normalizar_texto_ia)
-    nombres = [(vista.get("jugador") or {}).get("Nombre", "")] + list(vista.get("alias") or [])
-    analisis["similares"] = filtrar_similares(analisis.get("similares"), nombres)
-    return analisis
-
-
-# ─── Render HTML determinista ─────────────────────────────────────────────────
-
-_NOMBRE_RANK = {
-    "Puntos": "puntos", "Rebotes": "rebotes", "Asistencias": "asistencias",
-    "Recuperaciones": "recuperaciones", "Tapones": "tapones",
-    "Valoración": "valoración", "Minutos": "minutos", "Partidos": "partidos",
-}
-
-
-def _e(v: Any) -> str:
-    s = str(v if v is not None else "—").strip()
-    return html.escape("—" if s in ("", "–") else s)
-
-
-def _leyenda(texto: str) -> str:
-    if not texto:
-        return ""
-    return (
-        f'<p style="font-size:10.5px;color:{INK_SOFT};margin:-14px 0 20px;'
-        f'line-height:1.5;">{_e(texto)}</p>'
-    )
-
-
-def tabla(
-    titulo: str,
-    filas: List[List[Any]],
-    cabecera: Optional[List[str]] = None,
-    leyenda: str = "",
-    extra: str = "",
-) -> str:
-    if not filas:
-        return ""
-    th = ""
-    if cabecera:
-        celdas = "".join(
-            f'<th style="background-color:{COURT};color:{COURT_INK};padding:9px;'
-            f'text-align:center;font-size:12.5px;letter-spacing:1px;">{_e(c)}</th>'
-            for c in cabecera
-        )
-        th = f"<thead><tr>{celdas}</tr></thead>"
-    trs = ""
-    for fila in filas:
-        tds = "".join(
-            f'<td style="padding:8px;border-bottom:1px solid {LINE};'
-            f'text-align:center;font-size:13px;color:{INK};">{"" if c is _HUECO else _e(c)}</td>'
-            for c in fila
-        )
-        trs += f"<tr>{tds}</tr>"
-    t = (
-        f'<h3 style="color:{INK};font-size:14.5px;margin:18px 0 8px;'
-        f'font-family:{FONT_BODY};">{_e(titulo)}</h3>'
-        if titulo
-        else ""
-    )
-    # Las tablas cortas no se parten entre páginas; las largas sí (la cabecera se repite).
-    clase = "bloque" if len(filas) <= 10 else "bloque-largo"
-    return (
-        f'<div class="{clase}">{t}'
-        f'<table style="width:100%;border-collapse:collapse;margin-bottom:20px;">{th}<tbody>{trs}</tbody></table>'
-        f"{extra}{_leyenda(leyenda)}</div>"
-    )
-
-
-def h2(texto: str) -> str:
-    return (
-        f'<h2 style="color:{BRAND};border-bottom:2px solid {ACCENT};'
-        f'padding-bottom:8px;font-size:19px;margin-top:28px;'
-        f'font-family:{FONT_BODY};">{_e(texto)}</h2>'
-    )
-
-
-def _en_dos_columnas(filas: List[List[Any]]) -> List[List[Any]]:
-    mitad = (len(filas) + 1) // 2
-    return [a + (filas[mitad + i] if mitad + i < len(filas) else [_HUECO, _HUECO]) for i, a in enumerate(filas[:mitad])]
-
-
-def _fila_stats(stats: Dict[str, Any], cols: Columnas) -> Tuple[List[str], List[str]]:
-    presentes = [(k, et) for k, et in cols if stats.get(k) not in _VACIOS]
-    return [et for _, et in presentes], [str(stats[k]) for k, _ in presentes]
-
-
-def _linea_rankings(ranks: Dict[str, Any]) -> str:
-    partes = []
-    for k, v in (ranks or {}).items():
-        num = str(v).replace("#", "").strip().split()[0] if v else ""
-        if num:
-            partes.append(f"#{num} en {_NOMBRE_RANK.get(k, k)}")
-    if not partes:
-        return ""
-    return (
-        f'<p style="font-size:12.5px;color:{ACCENT_600};margin:-10px 0 16px;">'
-        f"Top de liga: {_e(' · '.join(partes[:6]))}</p>"
-    )
-
-
-def _seccion_foda(foda: Dict[str, List[str]]) -> str:
-    bloques = [
-        ("Fortalezas", FODA_FORTALEZAS, foda.get("fortalezas") or []),
-        ("Oportunidades", FODA_OPORTUNIDADES, foda.get("oportunidades") or []),
-        ("Debilidades", FODA_DEBILIDADES, foda.get("debilidades") or []),
-        ("Amenazas", FODA_AMENAZAS, foda.get("amenazas") or []),
-    ]
-    secciones = ""
-    for titulo, color, puntos in bloques:
-        lis = "".join(f"<li>{_e(p)}</li>" for p in puntos) or "<li>—</li>"
-        secciones += (
-            f'<section style="background-color:{SURFACE};border:1px solid {LINE};'
-            f'border-left:4px solid {color};padding:14px 16px;border-radius:6px;">'
-            f'<h3 style="color:{color};margin:0 0 8px;font-size:13.5px;'
-            f'text-transform:uppercase;letter-spacing:1px;">{titulo}</h3>'
-            f'<ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.5;">{lis}</ul>'
-            f"</section>"
-        )
-    return (
-        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;'
-        f'margin-bottom:24px;">{secciones}</div>'
-    )
-
-
-def _parrafo(texto: Any) -> str:
-    return f'<p style="font-size:13.5px;line-height:1.6;">{_e(texto)}</p>'
-
-
-def render_html(vista: Dict[str, Any], analisis: Dict[str, Any], comp: Competicion) -> str:
-    jugador = vista.get("jugador") or {}
-    temp = vista.get("temporada") or {}
-    carrera = vista.get("carrera") or {}
-    etiqueta = temp.get("etiqueta", "")
-    norm = comp.clave_normalizado
-    m = comp.minutos_normalizacion
-    corta = vista.get("muestra_corta") or {}
-
-    # ── Cabecera ──
-    foto = vista.get("foto") or ""
-    img = (
-        f'<img src="{html.escape(foto)}" alt="" style="max-width:150px;border-radius:8px;"/>'
-        if foto else ""
-    )
-    linea = " · ".join(
-        _e(x) for x in (
-            jugador.get("Posición"), jugador.get("Equipo"),
-            f"Dorsal {jugador['Dorsal']}" if jugador.get("Dorsal") else None,
-        ) if x
-    )
-    cabecera = f"""
-    <div style="display:flex;align-items:center;gap:24px;border-bottom:3px solid {ACCENT};
-                padding-bottom:20px;margin-bottom:26px;padding-right:110px;">
-      {img}
-      <div>
-        <h1 style="color:{BRAND};margin:0 0 8px;font-size:28px;letter-spacing:.5px;
-                   font-family:{FONT_BODY};">{_e(jugador.get("Nombre"))}</h1>
-        <p style="margin:0;font-size:16px;color:{INK_SOFT};">{linea}</p>
-        <p style="margin:6px 0 0;font-size:11px;color:{ACCENT_600};
-                  text-transform:uppercase;letter-spacing:2px;">
-          Informe de scouting · {_e(comp.nombre)}{f" · Temporada {_e(etiqueta)}" if etiqueta else ""}
-        </p>
-      </div>
-    </div>"""
-
-    # ── Perfil ──
-    perfil = h2("Perfil del jugador") + tabla(
-        "", [[k, v] for k, v in jugador.items() if k != "Nombre"]
-    )
-
-    # ── Métricas ──
-    stats_html = h2("Métricas de rendimiento")
-    if temp.get("promedios"):
-        cortas = corta.get("temporada") or {}
-        cab, fila = _fila_stats(_marcar(temp["promedios"], cortas), comp.col_promedios)
-        stats_html += tabla(
-            f"Promedios por partido · {etiqueta}" if etiqueta else "Promedios por partido",
-            [fila], cab, extra=_linea_rankings(temp.get("rankings_liga") or {}),
-            leyenda=_nota_muestra(cortas, temp["promedios"]),
-        )
-
-    periodos = [
-        (f"Temporada {etiqueta}" if etiqueta else "Temporada", temp.get(norm) or {}),
-        ("Carrera", carrera.get(norm) or {}),
-    ]
-    cols_norm = [(k, et) for k, et in comp.col_normalizado if any(p.get(k) for _, p in periodos)]
-    filas_norm = [[nombre] + [p.get(k, "—") for k, _ in cols_norm] for nombre, p in periodos if p]
-    if cols_norm and filas_norm:
-        stats_html += tabla(
-            f"Per-{m} minutos (calculado)", filas_norm, ["Periodo"] + [et for _, et in cols_norm],
-            leyenda=f"Calculado por Basketmática: valor por partido × {m} ÷ minutos por partido.",
-        )
-
-    ratios = temp.get("ratios") or {}
-    if ratios:
-        stats_html += tabla(
-            f"Ratios y volumen · {etiqueta}" if etiqueta else "Ratios y volumen",
-            [[k, v] for k, v in ratios.items()], ["Métrica", "Valor"],
-            leyenda=comp.leyenda_ratios,
-        )
-
-    if carrera.get("promedios"):
-        cortas = corta.get("carrera") or {}
-        cab, fila = _fila_stats(_marcar(carrera["promedios"], cortas), comp.col_promedios)
-        stats_html += tabla(
-            f"Promedios de carrera en la {comp.nombre}", [fila], cab,
-            leyenda=_nota_muestra(cortas, carrera["promedios"]),
-        )
-
-    avanz = vista.get("avanzadas_oficiales") or {}
-    if avanz:
-        cortas = corta.get("temporada") or {}
-        filas = [[k, v] for k, v in _marcar(avanz, cortas).items()]
-        cab = ["Métrica", "Valor"]
-        if len(filas) > 6:
-            filas, cab = _en_dos_columnas(filas), cab * 2
-        nota = _nota_muestra(cortas, avanz)
-        stats_html += tabla(
-            comp.titulo_avanzadas, filas, cab,
-            leyenda=f"{nota} {comp.leyenda_avanzadas}" if nota else comp.leyenda_avanzadas,
-        )
-
-    trayectoria = vista.get("trayectoria") or []
-    if len(trayectoria) >= 2:
-        cols = [(k, et) for k, et in comp.col_trayectoria if any(t.get(k) for t in trayectoria)]
-        titulo = "Trayectoria temporada a temporada"
-        total = vista.get("trayectoria_temporadas_totales")
-        if total:
-            titulo += f" (últimas {len(trayectoria)} de {total})"
-        por_temp = corta.get("trayectoria") or {}
-        filas = [_marcar(t, por_temp.get(t.get("Temporada"))) for t in trayectoria]
-        stats_html += tabla(
-            titulo, [[t.get(k, "—") for k, _ in cols] for t in filas],
-            [et for _, et in cols],
-            leyenda=AVISO_MUESTRA if por_temp else "",
-        )
-
-    records = vista.get("records") or {}
-    if records:
-        stats_html += tabla(
-            "Récords en un partido",
-            [[met, d.get("valor", "—"), d.get("partido", "—")]
-             for met, d in records.items() if isinstance(d, dict)],
-            ["Métrica", "Valor", "Partido"],
-        )
-
-    # ── Análisis del LLM ──
-    analisis_html = (
-        h2("Análisis de desempeño")
-        + _parrafo(analisis.get("resumen_desempeno"))
-        + h2("Análisis FODA")
-        + _seccion_foda(analisis.get("foda") or {})
-        + h2("Proyección")
-        + _parrafo(analisis.get("proyeccion"))
-    )
-    similares = analisis.get("similares") or []
-    cierre = ""
-    if similares:
-        cierre = (
-            h2("Perfiles similares")
-            + "<ul style='font-size:13.5px;line-height:1.7;'>"
-            + "".join(
-                f"<li><strong>{_e(s.get('nombre'))}</strong>: {_e(s.get('razon'))}</li>"
-                for s in similares
-            )
-            + "</ul>"
-        )
-
-    pie = (
-        f'<p style="margin-top:32px;padding-top:12px;border-top:1px solid {ACCENT};'
-        f'font-size:10.5px;color:{INK_SOFT};text-transform:uppercase;letter-spacing:2px;">'
-        f"Basketmática · basketmatica.com · Datos: {_e(comp.fuente)} · "
-        f"Análisis: {_e(analisis.get('_modelo', ''))}</p>"
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8">
-<style>
-  @page {{ size: A4; margin: 16mm 0; background: {BG}; }}
-  h2, h3, thead {{ break-after: avoid; }}
-  .bloque, section, li {{ break-inside: avoid; }}
-  p {{ orphans: 3; widows: 3; }}
-</style></head>
-<body style="background-color:{BG};margin:0;
-             font-family:{FONT_BODY};line-height:1.55;color:{INK};">
-  <div style="margin:0 auto;padding:0 40px;background-color:{BG};position:relative;">
-    <img src="{LOGO_URL}" alt="Basketmática"
-         style="position:absolute;top:0;right:40px;width:90px;opacity:.85;"/>
-    {cabecera}
-    {perfil}
-    {stats_html}
-    {analisis_html}
-    <div class="bloque">{cierre}{pie}</div>
-  </div>
-</body></html>"""
 
 
 # ─── Pipeline ─────────────────────────────────────────────────────────────────
 
 
+def nombre_fichero(nombre: str) -> str:
+    s = unicodedata.normalize("NFKD", nombre or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^A-Za-z0-9-]+", "_", s).strip("_") or "Jugador"
+
+
 def generar_pdf(
     vista: Dict[str, Any], comp: Competicion, proveedores: List[ProviderConfig]
 ) -> bytes:
-    vista = preparar_vista(vista, comp)
+    """`vista` es la salida de `preparar_vista`."""
     analisis = generar_analisis(vista, comp, proveedores)
-    pdf: bytes = HTML(string=render_html(vista, analisis, comp)).write_pdf()
+    pdf = render_pdf(vista, analisis, comp)
     logger.info("✓ PDF generado (%d KB).", len(pdf) // 1024)
     return pdf

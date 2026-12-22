@@ -9,21 +9,24 @@ de botones.
 Secrets (Streamlit Cloud → Settings → Secrets):
     BALLDONTLIE_API_KEY = "..."        # datos NBA (gratis, app.balldontlie.io)
     GROQ_API_KEY = "..."               # análisis LLM (gratis, console.groq.com)
-    # Fallbacks opcionales:
-    # OPENROUTER_API_KEY = "..."
-    # API_KEY = "..."                  # Gemini (si tu cuenta antigua conserva free tier)
-    # LLM_PROVIDERS = "groq,openrouter,gemini"
+    # Respaldos gratuitos (ver README):
+    # CLOUDFLARE_API_KEY = "..."
+    # CLOUDFLARE_BASE_URL = "https://api.cloudflare.com/client/v4/accounts/<ID>/ai/v1"
+    # CEREBRAS_API_KEY = "..."
+    # Límite ampliado para suscriptores de la newsletter:
+    # BEEHIIV_API_KEY = "..."
+    # BEEHIIV_PUBLICATION_ID = "..."
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
 import os
-import re
 import time
-import unicodedata
+import uuid
 
 import streamlit as st
 
@@ -34,10 +37,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nba-report")
 
-from informe_comun import preparar_vista  # noqa: E402
+from acceso import (  # noqa: E402
+    LIMITE_ANONIMO,
+    LIMITE_SUSCRIPTOR,
+    TTL_INFORME_S,
+    ComprobacionFallida,
+    Credenciales,
+    Cuotas,
+    ip_cliente,
+)
+from informe_comun import SinEstadisticas, generar_pdf, nombre_fichero  # noqa: E402
 from llm_client import SinCapacidad, cargar_proveedores  # noqa: E402
 from nba_data import obtener_datos_jugador  # noqa: E402
-from report_nba import COMPETICION, construir_vista, generar_pdf_jugador_nba  # noqa: E402
+from report_nba import COMPETICION, preparar_informe  # noqa: E402
+
+NEWSLETTER_URL = "https://basketmatica.beehiiv.com"
+SERVICIOS_URL = "https://basketmatica.com/servicios"
 
 # ─── Design tokens (espejo de :root en global.css) ────────────────────────────
 BG = "#F4EFE5"
@@ -81,7 +96,7 @@ st.markdown(
       html, body, [data-testid="stAppViewContainer"], p, li {{
         font-family: {FONT_BODY};
       }}
-      label, .stButton button, .stDownloadButton button,
+      label, .stButton button, .stDownloadButton button, .stFormSubmitButton button,
       .bm-kicker, .bm-title, .bm-meta, [data-testid="stExpander"] summary {{
         font-family: {FONT_DISPLAY} !important;
       }}
@@ -119,7 +134,7 @@ st.markdown(
       .stTextInput input::placeholder {{ color: {INK_SOFT}; opacity: .75; }}
 
       /* ── Botones: teal genera, espresso descarga ── */
-      .stButton button, .stDownloadButton button {{
+      .stButton button, .stDownloadButton button, .stFormSubmitButton button {{
         border: none !important;
         border-radius: 10px;
         font-weight: 700;
@@ -128,8 +143,14 @@ st.markdown(
         padding: .62rem;
         transition: background .15s ease;
       }}
-      .stButton button {{ background: {ACCENT} !important; color: {SURFACE} !important; }}
-      .stButton button:hover {{ background: {ACCENT_600} !important; }}
+      .stButton button, .stFormSubmitButton button {{
+        background: {ACCENT} !important; color: {SURFACE} !important;
+      }}
+      .stButton button:hover, .stFormSubmitButton button:hover {{
+        background: {ACCENT_600} !important;
+      }}
+      .stFormSubmitButton button p {{ color: {SURFACE} !important; }}
+      .stDownloadButton button p {{ color: {SURFACE} !important; }}
       .stDownloadButton button {{ background: {BRAND} !important; color: {SURFACE} !important; }}
       .stDownloadButton button:hover {{ background: {BRAND_600} !important; }}
 
@@ -180,17 +201,59 @@ def datos_jugador(nombre_normalizado: str):
     return obtener_datos_jugador(nombre_normalizado)
 
 
-@st.cache_data(ttl=60 * 60 * 6, max_entries=400, show_spinner=False)
-def informe_pdf(datos_json: str, _proveedores: list) -> bytes:
-    # Clave = datos del jugador: si ESPN actualiza sus estadísticas, el informe se regenera.
-    return generar_pdf_jugador_nba("", _proveedores, player_data=json.loads(datos_json))
+@st.cache_data(ttl=TTL_INFORME_S, max_entries=400, show_spinner=False)
+def informe_pdf(vista_json: str, _proveedores: list) -> bytes:
+    # Clave = lo que pinta el informe: si cambian las estadísticas, se regenera.
+    return generar_pdf(json.loads(vista_json), COMPETICION, _proveedores)
 
 
-def _safe_filename(name: str) -> str:
-    s = unicodedata.normalize("NFKD", name)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    s = re.sub(r"[^A-Za-z0-9-]+", "_", s).strip("_")
-    return s or "Jugador"
+@st.cache_resource
+def cuotas() -> Cuotas:
+    return Cuotas()
+
+
+def secretos() -> dict:
+    try:
+        return {**os.environ, **st.secrets}
+    except FileNotFoundError:  # sin secrets.toml, solo variables de entorno
+        return dict(os.environ)
+
+
+def identificar(correo: str, cred: Credenciales | None) -> tuple[str, int]:
+    """(identidad, límite diario) de quien pide el informe."""
+    sesion = st.session_state.setdefault("sesion", uuid.uuid4().hex)
+    ip = ip_cliente(dict(st.context.headers), st.context.ip_address)
+    visitante = cuotas().visitante(ip, sesion)
+    if correo.strip() and cred:
+        try:
+            if cuotas().es_suscriptor(correo, visitante, cred):
+                return cuotas().identidad_suscriptor(correo), LIMITE_SUSCRIPTOR
+            st.info(
+                "No encontramos ese correo entre los suscriptores. "
+                f"[Suscríbete gratis]({NEWSLETTER_URL}) y vuelve a probar en un par de minutos."
+            )
+        except ValueError as exc:
+            st.warning(str(exc))
+        except ComprobacionFallida as exc:
+            logger.warning("Beehiiv no responde: %s", exc)
+            st.warning(
+                "Ahora mismo no podemos comprobar la suscripción: se aplica el límite "
+                "sin registro."
+            )
+    return visitante, LIMITE_ANONIMO
+
+
+def avisar_sin_cupo(limite: int, cred: Credenciales | None) -> None:
+    if limite == LIMITE_ANONIMO and cred:
+        st.warning(
+            f"Has llegado a los {limite} informes nuevos de hoy. Con la newsletter "
+            f"(gratis) tienes hasta {LIMITE_SUSCRIPTOR} al día: escribe tu correo arriba."
+        )
+        st.link_button("Suscribirme a la newsletter", NEWSLETTER_URL)
+    else:
+        st.warning(
+            f"Has llegado a los {limite} informes nuevos de hoy. Mañana tienes más."
+        )
 
 
 # ─── Rate limit por sesión (anti-ráfaga, no anti-uso) ──────────────────────────
@@ -220,8 +283,12 @@ def _rate_limit_espera() -> float:
 
 # ─── UI ───────────────────────────────────────────────────────────────────────
 
-st.markdown('<p class="bm-kicker">Basketmática · Herramienta</p>', unsafe_allow_html=True)
+st.markdown(
+    '<p class="bm-kicker">Basketmática · Herramienta</p>', unsafe_allow_html=True
+)
 st.markdown('<p class="bm-title">Genera tu reporte</p>', unsafe_allow_html=True)
+
+cred = Credenciales.de(secretos())
 
 with st.form("form-reporte"):
     nombre = st.text_input(
@@ -229,6 +296,18 @@ with st.form("form-reporte"):
         placeholder="Ej. LeBron James, Santi Aldama…",
         max_chars=80,
     )
+    correo = ""
+    if cred:
+        with st.expander(
+            f"¿Sigues la newsletter? Hasta {LIMITE_SUSCRIPTOR} informes al día"
+        ):
+            correo = st.text_input(
+                "Correo de suscripción", placeholder="tu@correo.com", max_chars=254
+            )
+            st.caption(
+                "Solo se usa para comprobar la suscripción; no se guarda. "
+                f"[Suscribirme gratis]({NEWSLETTER_URL})"
+            )
     enviar = st.form_submit_button("Generar informe PDF")
 
 if enviar:
@@ -247,43 +326,63 @@ if enviar:
         st.stop()
     st.session_state["informes_ts"].append(time.monotonic())
 
-    bdl = str(
-        st.secrets.get("BALLDONTLIE_API_KEY", os.getenv("BALLDONTLIE_API_KEY", ""))
-    ).strip()
+    bdl = str(secretos().get("BALLDONTLIE_API_KEY", "")).strip()
     if bdl:
         os.environ["BALLDONTLIE_API_KEY"] = bdl
 
-    proveedores = cargar_proveedores({**os.environ, **st.secrets})
+    proveedores = cargar_proveedores(secretos())
 
     try:
         with st.spinner("Buscando al jugador en balldontlie y ESPN…"):
-            data = datos_jugador(nombre.lower())
+            vista = preparar_informe(datos_jugador(nombre.lower()))
 
-        vista = preparar_vista(construir_vista(data), COMPETICION)
         jugador = vista.get("jugador", {})
         nombre_jugador = jugador.get("Nombre") or nombre
-        temporada = vista.get("temporada", {}).get("etiqueta", "")
+        temporada = (vista.get("temporada") or {}).get("etiqueta", "")
         st.markdown(
             f'<p class="bm-meta"><strong>{html.escape(nombre_jugador)}</strong> · '
-            f'{html.escape(jugador.get("Equipo", "—"))}'
+            f"{html.escape(jugador.get('Equipo', '—'))}"
             + (f" · Temporada {html.escape(temporada)}" if temporada else "")
             + "</p>",
             unsafe_allow_html=True,
         )
 
-        with st.spinner("Redactando el análisis y montando el PDF… (~10-25 s)"):
-            pdf = informe_pdf(json.dumps(data, ensure_ascii=False), proveedores)
+        vista_json = json.dumps(vista, ensure_ascii=False)
+        informe = hashlib.sha256(vista_json.encode()).hexdigest()
+        identidad, limite = identificar(correo, cred)
+        reserva = cuotas().reservar(identidad, limite, informe)
 
-        st.download_button(
-            label="⬇  Descargar informe PDF",
-            data=pdf,
-            file_name=f"{_safe_filename(nombre_jugador)}_Report.pdf",
-            mime="application/pdf",
-        )
+        if reserva is None:
+            avisar_sin_cupo(limite, cred)
+        else:
+            try:
+                with st.spinner("Redactando el análisis y montando el PDF… (~10-25 s)"):
+                    pdf = informe_pdf(vista_json, proveedores)
+            except BaseException:
+                if reserva:
+                    cuotas().liberar(identidad, informe)
+                raise
+            cuotas().confirmar(informe)
 
-        with st.expander("Ver datos del informe (JSON)"):
-            st.json({k: v for k, v in vista.items() if k not in ("foto", "alias")})
+            st.download_button(
+                label="⬇  Descargar informe PDF",
+                data=pdf,
+                file_name=f"{nombre_fichero(nombre_jugador)}_Report.pdf",
+                mime="application/pdf",
+                on_click="ignore",
+            )
+            st.caption(
+                f"Te quedan {cuotas().restantes(identidad, limite)} informes nuevos hoy."
+            )
 
+            with st.expander("Ver datos del informe (JSON)"):
+                st.json({k: v for k, v in vista.items() if k not in ("foto", "alias")})
+
+    except SinEstadisticas as exc:
+        datos_jugador.clear(
+            nombre.lower()
+        )  # que el reintento vuelva a consultar la fuente
+        st.error(str(exc))
     except ValueError as exc:
         st.error(str(exc))
     except EnvironmentError as exc:
@@ -293,8 +392,8 @@ if enviar:
         st.warning(
             "⏳ **Ahora mismo hay más demanda de la que podemos atender.** El "
             "análisis lo redacta un servicio de IA con cupo gratuito y está al "
-            "límite. Vuelve a intentarlo en unos minutos; los informes generados "
-            "hoy se descargan al instante."
+            "límite. Vuelve a intentarlo en unos minutos; los informes ya generados "
+            "se descargan al instante."
         )
     except RuntimeError as exc:
         logger.warning("Error transitorio generando informe: %s", exc)
@@ -307,10 +406,11 @@ if enviar:
         st.error("Error interno al generar el informe. Inténtalo de nuevo más tarde.")
 
 st.markdown(
-    '<div class="bm-nota">Todos los valores proceden de balldontlie y de las '
-    "estadísticas oficiales de ESPN. Las métricas que calcula Basketmática "
-    "(per-36 y ratios de tiro) se etiquetan siempre como calculadas. "
-    "El modelo de IA solo redacta el texto analítico sobre esos mismos datos, "
-    "sin intervenir en las cifras.</div>",
+    '<div class="bm-nota">Las cifras salen de balldontlie y de ESPN; los '
+    "percentiles y los perfiles parecidos los calcula Basketmática con las "
+    "estadísticas de toda la liga. La IA solo redacta el texto sobre esos datos. "
+    f"Informes nuevos al día: {LIMITE_ANONIMO} sin registro, {LIMITE_SUSCRIPTOR} "
+    "con la newsletter.<br>¿Informes de equipo o de rival para tu club? "
+    f'<a href="{SERVICIOS_URL}" target="_blank">basketmatica.com/servicios</a></div>',
     unsafe_allow_html=True,
 )

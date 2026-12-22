@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
+import unicodedata
 from datetime import date
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 import httpx
 from nba_api.stats.static import players as players_static
+
+from referencia import Referencia
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +25,8 @@ BDL_API_KEY = os.getenv("BALLDONTLIE_API_KEY", "").strip()
 # ESPN API "oculta" — sin auth, sin clave. Akamai-fronted, cloud-friendly.
 ESPN_WEB_BASE = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba"
 ESPN_SEARCH_URL = "https://site.web.api.espn.com/apis/common/v3/search"
+# La búsqueda anterior ya no devuelve a los retirados; esta sí.
+ESPN_SEARCH_V2_URL = "https://site.web.api.espn.com/apis/search/v2"
 ESPN_HEADSHOT_URL = "https://a.espncdn.com/i/headshots/nba/players/full/{espn_id}.png"
 
 # UA de navegador estándar — ESPN responde 403 a UAs vacíos o de bots conocidos.
@@ -364,16 +370,43 @@ def _espn_get(url: str, params: Optional[dict] = None, retries: int = 2) -> Opti
     return None
 
 
-@lru_cache(maxsize=256)
+_ids_espn: Dict[str, str] = {}
+
+
+def _sin_tildes(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s or "")
+    return "".join(c for c in s if not unicodedata.combining(c)).lower()
+
+
 def _espn_buscar_atleta_id(nombre: str) -> Optional[str]:
     """
     Busca un atleta NBA en ESPN por nombre y devuelve su ID (string) o None.
-    Cacheada para no repetir búsquedas en la misma instancia.
+    Solo se cachean los aciertos: un fallo puntual de ESPN no debe fijarse.
     """
     nombre = (nombre or "").strip()
     if not nombre:
         return None
+    if nombre not in _ids_espn:
+        aid = _buscar_en_activos(nombre) or _buscar_en_todos(nombre)
+        if not aid:
+            return None
+        _ids_espn[nombre] = aid
+    return _ids_espn[nombre]
 
+
+def _buscar_en_todos(nombre: str) -> Optional[str]:
+    """Segundo intento, incluye retirados. Solo jugadores NBA (liga 46) que coincidan."""
+    data = _espn_get(ESPN_SEARCH_V2_URL, params={"query": nombre, "limit": 10, "type": "player"})
+    tokens = _sin_tildes(nombre).split()
+    for grupo in (data or {}).get("results") or []:
+        for c in grupo.get("contents") or []:
+            m = re.search(r"~l:46~a:(\d+)$", str(c.get("uid", "")))
+            if m and all(t in _sin_tildes(c.get("displayName", "")) for t in tokens):
+                return m.group(1)
+    return None
+
+
+def _buscar_en_activos(nombre: str) -> Optional[str]:
     data = _espn_get(
         ESPN_SEARCH_URL,
         params={
@@ -892,6 +925,7 @@ def obtener_datos_jugador(nombre_jugador: str) -> Dict[str, Any]:
 
     if espn_id:
         logger.info("✓ ESPN athlete ID: %s", espn_id)
+        bio["ESPN_id"] = espn_id
         bio["Fecha nacimiento"] = _espn_fecha_nacimiento(espn_id)
         try:
             stats = _extraer_stats_completas_espn(espn_id)
@@ -965,3 +999,157 @@ def obtener_datos_jugador(nombre_jugador: str) -> Dict[str, Any]:
         "Datos personales": bio,
         "Estadísticas": estadisticas,
     }
+
+
+# ─── Referencia de liga (percentiles y parecidos) ────────────────────────────
+
+_TTL_LIGA_S = 24 * 3600
+_cache_liga: Dict[str, tuple] = {}
+
+
+def _nombres_categorias(data: dict) -> Dict[str, List[str]]:
+    """ESPN nombra las columnas una sola vez, en la raíz de la respuesta."""
+    return {c["name"]: c["names"] for c in data.get("categories") or [] if c.get("names")}
+
+
+def _equipos_liga(data: dict) -> Dict[str, Dict[str, float]]:
+    """Promedios por partido de cada equipo; los de sus rivales con prefijo 'op_'."""
+    nombres = _nombres_categorias(data)
+    equipos: Dict[str, Dict[str, float]] = {}
+    for t in data.get("teams") or []:
+        stats: Dict[str, float] = {}
+        for c in t.get("categories") or []:
+            titulo = str(c.get("displayName", ""))
+            if titulo.endswith("Differential"):
+                continue
+            prefijo = "op_" if titulo.startswith("Opponent") else ""
+            for nombre, v in zip(nombres.get(c.get("name"), []), c.get("values") or []):
+                stats[prefijo + nombre] = v
+        equipos[str((t.get("team") or {}).get("id"))] = stats
+    return equipos
+
+
+def _tasas(s: Dict[str, float], e: Dict[str, float], pj: float, minutos: float) -> Dict[str, Any]:
+    """USG%, AST%, REB%, STL% y BLK% (48 minutos por partido de equipo)."""
+
+    def por(a: float, b: float) -> Optional[float]:
+        return round(100 * a / b, 2) if b > 0 else None
+
+    cuota = minutos / pj / 48  # parte del partido que está en pista
+    try:
+        posesiones = (
+            s["fieldGoalsAttempted"] + 0.44 * s["freeThrowsAttempted"] + s["turnovers"]
+        ) / pj
+        tm = e["avgFieldGoalsAttempted"] + 0.44 * e["avgFreeThrowsAttempted"] + e["avgTurnovers"]
+        op = (
+            e["op_avgFieldGoalsAttempted"]
+            + 0.44 * e["op_avgFreeThrowsAttempted"]
+            - e["op_avgOffensiveRebounds"]
+            + e["op_avgTurnovers"]
+        )
+        rebotes = sum(
+            e[k] for k in (
+                "avgOffensiveRebounds", "avgDefensiveRebounds",
+                "op_avgOffensiveRebounds", "op_avgDefensiveRebounds",
+            )
+        )  # fmt: skip
+        return {
+            "usg": por(posesiones, cuota * tm),
+            "ast_pct": por(
+                s["assists"] / pj, cuota * e["avgFieldGoalsMade"] - s["fieldGoalsMade"] / pj
+            ),
+            "trb_pct": por(s["rebounds"] / pj, cuota * rebotes),
+            "stl_pct": por(s["steals"] / pj, cuota * op),
+            "blk_pct": por(
+                s["blocks"] / pj,
+                cuota
+                * (e["op_avgFieldGoalsAttempted"] - e["op_avgThreePointFieldGoalsAttempted"]),
+            ),
+        }
+    except KeyError:
+        return {}
+
+
+def _filas_liga(atletas: dict, equipos: dict, temporada: str) -> List[Dict[str, Any]]:
+    nombres = _nombres_categorias(atletas)
+    jugados = sorted(e.get("gamesPlayed") or 0 for e in equipos.values())
+    partidos_medios = jugados[len(jugados) // 2] if jugados else 0
+    filas = []
+    for atleta in atletas.get("athletes") or []:
+        a = atleta.get("athlete") or {}
+        s: Dict[str, float] = {}
+        for c in atleta.get("categories") or []:
+            s.update(zip(nombres.get(c.get("name"), []), c.get("values") or []))
+        pj, minutos = s.get("gamesPlayed") or 0, s.get("minutes") or 0
+        if not pj or not minutos:
+            continue
+        equipo = equipos.get(str(a.get("teamId"))) or {}
+        fila = {
+            "id": str(a.get("id")),
+            "nombre": a.get("displayName") or "",
+            "equipo": a.get("teamShortName") or "",
+            "temporada": temporada,
+            "pj": int(pj),
+            "eq_pj": int(equipo.get("gamesPlayed") or partidos_medios),
+            "min": minutos,
+            "oreb": None,
+            "dreb": None,
+            "val": None,
+            "usg": None,
+            "ast_pct": None,
+            "orb_pct": None,
+            "drb_pct": None,
+            "trb_pct": None,
+            "stl_pct": None,
+            "blk_pct": None,
+        }
+        for destino, origen in (
+            ("pts", "points"), ("reb", "rebounds"), ("ast", "assists"), ("stl", "steals"),
+            ("blk", "blocks"), ("tov", "turnovers"), ("fgm", "fieldGoalsMade"),
+            ("fga", "fieldGoalsAttempted"), ("fg3m", "threePointFieldGoalsMade"),
+            ("fg3a", "threePointFieldGoalsAttempted"), ("ftm", "freeThrowsMade"),
+            ("fta", "freeThrowsAttempted"),
+        ):  # fmt: skip
+            fila[destino] = s.get(origen) or 0
+        if equipo:
+            fila.update(_tasas(s, equipo, pj, minutos))
+        filas.append(fila)
+    return filas
+
+
+def obtener_liga(temporada: str) -> Optional[Referencia]:
+    """
+    '2026-27' → todos los jugadores de la liga regular de esa temporada (dos
+    llamadas a ESPN, cacheadas un día). `None` si ESPN no responde: el informe
+    sale entonces sin percentiles.
+    """
+    if not re.match(r"^\d{4}-\d{2}$", temporada or ""):
+        return None
+    cacheada = _cache_liga.get(temporada)
+    if cacheada and time.monotonic() - cacheada[0] < _TTL_LIGA_S:
+        return cacheada[1]
+
+    comunes = {
+        "region": "us",
+        "lang": "en",
+        "contentorigin": "espn",
+        "season": int(temporada[:4]) + 1,
+        "seasontype": 2,
+    }
+    equipos = _espn_get(f"{ESPN_WEB_BASE}/statistics/byteam", params={**comunes, "limit": 40})
+    atletas = _espn_get(
+        f"{ESPN_WEB_BASE}/statistics/byathlete",
+        params={**comunes, "limit": 1000, "isqualified": "false"},
+    )
+    if not equipos or not atletas:
+        return None
+    try:
+        filas = _filas_liga(atletas, _equipos_liga(equipos), temporada)
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("Estadísticas de liga de ESPN ilegibles: %s", exc)
+        return None
+    if not filas:
+        return None
+    ref = Referencia(filas, {temporada: {"jornada": None, "playoffs": False}})
+    _cache_liga[temporada] = (time.monotonic(), ref)
+    return ref
