@@ -152,7 +152,7 @@ def _fila_barra(m: Dict[str, Any], orientativo: bool) -> str:
     )
 
 
-def _frente_a_la_liga(vista: Dict[str, Any]) -> str:
+def _frente_a_la_liga(vista: Dict[str, Any], comp: Any) -> str:
     liga = vista.get("frente_a_la_liga")
     if not liga:
         return (
@@ -183,6 +183,16 @@ def _frente_a_la_liga(vista: Dict[str, Any]) -> str:
             + " · ".join(cortas)
             + "."
         )
+    sin_umbral = [
+        m["metrica"] for m in liga.get("metricas") or [] if m.get("sin_umbral")
+    ]
+    if sin_umbral:
+        notas.append(
+            f"{' y '.join(sin_umbral)}: sin fiabilidad medida, no cuentan como fortaleza ni "
+            "debilidad."
+        )
+    if comp.nota_umbrales:
+        notas.append(comp.nota_umbrales)
     avisos = "".join(f'<p class="nota">{_e(n)}</p>' for n in notas if n)
     leyenda = (
         '<p class="nota leyenda">Percentil en la liga (la raya es la mitad): '
@@ -384,7 +394,7 @@ def _evolucion(vista: Dict[str, Any], comp: Any) -> str:
 
 def _trayectoria(vista: Dict[str, Any], comp: Any) -> str:
     temporadas = vista.get("trayectoria") or []
-    carrera = vista.get("carrera") or {}
+    total_liga = vista.get("total_liga") or {}
     if not temporadas:
         return ""
     cols = [
@@ -403,11 +413,11 @@ def _trayectoria(vista: Dict[str, Any], comp: Any) -> str:
 
     por_temporada = cortas.get("trayectoria") or {}
     filas = [fila(t, por_temporada.get(t.get("Temporada"), [])) for t in temporadas]
-    if len(carrera) > 1:
-        filas.append(fila(carrera, cortas.get("carrera") or [], "carrera"))
+    if len(total_liga) > 1:
+        filas.append(fila(total_liga, cortas.get("total_liga") or [], "total"))
     total = vista.get("trayectoria_temporadas_totales")
     nota = "TS% calculada por Basketmática a partir de puntos e intentos oficiales."
-    if por_temporada or cortas.get("carrera"):
+    if por_temporada or cortas.get("total_liga"):
         nota += " * Muestra corta (fiabilidad inferior a 0,5)."
     return (
         _h2(
@@ -462,8 +472,10 @@ def _metodo(vista: Dict[str, Any], comp: Any, analisis: Dict[str, Any]) -> str:
     return (
         '<div class="metodo">'
         + " ".join(partes)
-        + '<p class="clubes">Basketmática prepara informes de equipo y de rival para clubes · '
-        "basketmatica.com/servicios</p></div>"
+        + '<p class="clubes">Newsletter gratuita, con análisis de baloncesto y los datos de '
+        f'cada estudio: <a href="{html.escape(comp.enlace_newsletter("pdf", "pie"))}">'
+        "basketmatica.beehiiv.com</a><br>Informes de equipo y de rival para clubes: "
+        '<a href="https://basketmatica.com/servicios/">basketmatica.com/servicios</a></p></div>'
     )
 
 
@@ -544,7 +556,7 @@ h4 {{ margin: 0.25rem 0 0.15rem; font-size: 0.8rem; font-weight: 700; text-trans
             font-weight: 700; letter-spacing: 0.04rem; text-align: center; vertical-align: middle; }}
 .datos td {{ padding: 0.2rem; border-bottom: 0.07rem solid {LINE}; font-size: 0.82rem; text-align: center; }}
 .datos td.izq {{ text-align: left; }}
-.datos tr.carrera td {{ border-top: 0.12rem solid {BRAND}; font-weight: 700; }}
+.datos tr.total td {{ border-top: 0.12rem solid {BRAND}; font-weight: 700; }}
 .datos tr.propio td {{ background: {SURFACE}; font-weight: 700; }}
 .otros {{ margin-top: 0.4rem; font-size: 0.82rem; }}
 .discontinua {{ display: inline-block; width: 1.2rem; margin-right: 0.2rem; border-top: 0.1rem dashed {INK_SOFT}; vertical-align: middle; }}
@@ -552,6 +564,7 @@ h4 {{ margin: 0.25rem 0 0.15rem; font-size: 0.8rem; font-weight: 700; text-trans
 .metodo {{ margin-top: 0.9rem; padding-top: 0.45rem; border-top: 0.07rem solid {ACCENT};
           font-size: 0.72rem; line-height: 1.5; color: {INK_SOFT}; }}
 .clubes {{ margin-top: 0.25rem; font-weight: 700; color: {BRAND}; }}
+.clubes a {{ color: {ACCENT_600}; }}
 """
 
 
@@ -565,7 +578,7 @@ def render_html(
         _cabecera(vista, comp)
         + (f'<p class="titular">{_e(titular)}</p>' if titular else "")
         + _cifras(vista, comp)
-        + _frente_a_la_liga(vista)
+        + _frente_a_la_liga(vista, comp)
         + _lectura(vista, analisis)
         + _rol(analisis)
     )

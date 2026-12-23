@@ -58,6 +58,24 @@ MIN_COMPARADOS = 30  # con menos jugadores no hay percentil que valga
 # Intentos por partido de su equipo para tener percentil de acierto: un 1 de 1 no lidera nada.
 _INTENTOS_POR_PARTIDO = 0.5
 
+# Muestra con la que cada métrica llega a una fiabilidad de 0,5 en la ACB (2016/17 a 2025/26).
+# Copiado de outputs/umbrales.json en github.com/Basketmatica/basketmatica-estabilizacion-metrica
+UMBRALES_ACB: Dict[str, Tuple[float, str]] = {
+    "%3P": (206.1, "triples"),
+    "%2P": (64.7, "tiros de 2"),
+    "%TL": (21.8, "tiros libres"),
+    "eFG%": (158.9, "tiros de campo"),
+    "TS%": (162.2, "posesiones de tiro"),
+    "TOV%": (81.1, "usos"),
+    "FTr": (44.1, "tiros de campo"),
+    "3PAr": (4.7, "tiros de campo"),
+    "AST%": (27.5, "minutos"),
+    "ORB%": (52.9, "minutos"),
+    "DRB%": (65.1, "minutos"),
+    "STL%": (353.2, "minutos"),
+    "BLK%": (56.2, "minutos"),
+}
+
 _TIRO = {
     "fg2_pct": ("fg2m", "fg2a", 2),
     "fg3_pct": ("fg3m", "fg3a", 3),
@@ -75,7 +93,9 @@ class Metrica:
     estilo: bool = False  # describe cómo juega: ni fortaleza ni debilidad
     invertida: bool = False  # menos es mejor
     pct: bool = False
-    umbral: Optional[str] = None  # clave en Competicion.umbrales
+    # Clave en Competicion.umbrales. Sin ella, una métrica de calidad se enseña
+    # pero no puede ser fortaleza ni debilidad.
+    umbral: Optional[str] = None
 
 
 @dataclass
@@ -163,9 +183,9 @@ def percentil(valores: Sequence[float], x: float, invertida: bool = False) -> in
     return min(99, max(1, round(100 - p if invertida else p)))
 
 
-def nivel(p: int, estilo: bool = False) -> str:
+def nivel(p: int) -> str:
     if p >= 90:
-        return "muy alto" if estilo else "élite"
+        return "muy alto"
     if p >= 65:
         return "alto"
     return "medio" if p >= 35 else "bajo"
@@ -257,7 +277,7 @@ def contexto_liga(
             "metrica": m.etiqueta,
             "valor": _texto(r[0], m.pct),
             "percentil": r[1],
-            "nivel": nivel(r[1], m.estilo),
+            "nivel": nivel(r[1]),
             "tipo": "estilo" if m.estilo else "calidad",
         }
         corta = texto_muestra(
@@ -265,6 +285,8 @@ def contexto_liga(
         )
         if corta:
             item["muestra_corta"] = corta
+        elif not m.estilo and (m.umbral or "") not in (umbrales or {}):
+            item["sin_umbral"] = True  # nadie ha medido cuándo es fiable
         salida.append(item)
 
     rangos_cifras = {}
@@ -273,7 +295,7 @@ def contexto_liga(
         if r is not None:
             rangos_cifras[etiqueta] = {
                 "percentil": r[1],
-                "nivel": nivel(r[1], clave == "min_pg"),
+                "nivel": nivel(r[1]),
             }
 
     tiro = {}

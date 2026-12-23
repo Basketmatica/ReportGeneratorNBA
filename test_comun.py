@@ -19,8 +19,10 @@ from informe_comun import (
     SinEstadisticas,
     datos_para_ia,
     formato_es,
+    generar_analisis,
     normalizar_texto_ia,
     preparar_vista,
+    sin_carrera,
     verificar,
 )
 from informe_render import maquetar
@@ -59,11 +61,22 @@ def liga(*extra) -> Referencia:
 
 
 FIGURA = dict(
-    min=300, pts=190, ast=70, fgm=62, fga=110, fg3m=26, fg3a=55, ftm=40, fta=44
+    min=300,
+    pts=190,
+    ast=70,
+    ast_pct=44,
+    drb_pct=1,
+    fgm=62,
+    fga=110,
+    fg3m=26,
+    fg3a=55,
+    ftm=40,
+    fta=44,
 )
 
 COMP = Competicion(
     nombre="Liga de Prueba",
+    siglas="LDP",
     fuente="datos sintéticos",
     minutos_normalizacion=40,
     pj_minimo=10,
@@ -74,11 +87,16 @@ COMP = Competicion(
         Metrica("pts_n", "Puntos/40", "Anotación"),
         Metrica("ts", "TS%", "Anotación", pct=True, umbral="TS%"),
         Metrica("usg", "USG%", "Anotación", estilo=True, pct=True),
-        Metrica("ast_pct", "AST%", "Creación", pct=True),
-        Metrica("drb_pct", "DRB%", "Rebote", pct=True),
+        Metrica("ast_pct", "AST%", "Creación", pct=True, umbral="AST%"),
+        Metrica("drb_pct", "DRB%", "Rebote", pct=True, umbral="DRB%"),
     ),
     serie_evolucion=("Puntos", "Puntos por partido"),
-    umbrales={"TS%": (500.0, "posesiones de tiro")},
+    umbrales={
+        "TS%": (500.0, "posesiones de tiro"),
+        "AST%": (27.5, "minutos"),
+        "DRB%": (65.1, "minutos"),
+        "%3P": (206.1, "triples"),
+    },
 )  # fmt: skip
 
 
@@ -93,12 +111,13 @@ def vista_sintetica():
             {"Temporada": "26-27", "PJ": "10", "Puntos": "19", "TS%": "60.0%"},
             {"Temporada": "25-26", "PJ": "30", "Puntos": "12", "TS%": "55.5%"},
         ],
-        "carrera": {"Temporada": "Carrera", "PJ": "40", "Puntos": "13.8", "TS%": "56.4%"},
+        "total_liga": {"Temporada": "Total LDP", "PJ": "40", "Puntos": "13.8", "TS%": "56.4%"},
         "tiro": [
             {"tipo": "Triples", "clave": "%3P", "ref": "fg3_pct", "anotados": "2.6",
              "intentados": "5.5", "acierto": "47.3%"},
         ],
         "otros": {"Faltas recibidas por partido": "3.1"},
+        "muestras": {"temporada": {"%3P": 55}},
     }  # fmt: skip
 
 
@@ -143,6 +162,8 @@ def test_similares_una_fila_por_jugador_y_sin_el_propio():
 def test_formato_espanol_y_terminos():
     assert formato_es("47.3%") == "47,3 %"
     assert normalizar_texto_ia("Sale de la banca.") == "Sale del banquillo."
+    assert normalizar_texto_ia("Bloqueos (valor 9.1%).") == "Tapones (9,1 %)."
+    assert normalizar_texto_ia("El bloqueo directo.") == "El bloqueo directo."
 
 
 def test_vista_sin_estadisticas():
@@ -153,30 +174,81 @@ def test_vista_sin_estadisticas():
 
 def test_vista_con_liga_usa_ts_de_totales():
     v = preparada()
-    assert v["frente_a_la_liga"]["cifras"]["PTS"]["nivel"] == "élite"
+    assert v["frente_a_la_liga"]["cifras"]["PTS"]["nivel"] == "muy alto"
     assert v["trayectoria"][0]["TS%"] != "60,0 %"
     assert v["similares"]
 
 
-def test_la_ia_no_recibe_juicios_sobre_muestra_corta():
+def test_la_ia_no_recibe_lo_que_tiene_muestra_corta():
     datos = datos_para_ia(preparada())
-    grupos = datos["frente_a_la_liga"]
-    (ts,) = grupos["sin_juicio"]
-    assert ts["metrica"] == "TS%" and "percentil" not in ts
-    assert [m["metrica"] for m in grupos["estilo"]] == ["USG%"]
+    assert datos["sin_muestra"] == ["TS%", "Triples"]
+    crudo = json.dumps(datos, ensure_ascii=False)
+    for cifra in ("73,4 %", "47,3 %", "56,4 %"):  # TS% y triples de 26-27, TS% total
+        assert cifra not in crudo
+    assert datos["tiro"][0]["intentados"] == "5,5"  # el volumen sí
+    assert [m["metrica"] for m in datos["frente_a_la_liga"]["estilo"]] == ["USG%"]
     assert "similares" not in datos and "foto" not in datos
+
+
+def test_sin_minimo_de_minutos_no_hay_percentiles():
+    v = preparada()
+    v["frente_a_la_liga"]["aviso"] = "No llega al mínimo."
+    grupos = datos_para_ia(v)["frente_a_la_liga"]
+    assert set(grupos) == {"alcance", "aviso", "sin_juicio"}
+    assert not any("percentil" in m for m in grupos["sin_juicio"])
+
+
+def test_python_avisa_de_la_muestra_corta(monkeypatch):
+    monkeypatch.setattr(
+        "informe_comun.generar_json", lambda *a, validar, **kw: validar(analisis())
+    )
+    assert generar_analisis(preparada(), COMP, [])["que_vigilar"] == [
+        "Muestra todavía corta para sacar conclusiones: "
+        "TS% (129 posesiones de tiro) y triples (55 intentos).",
+        "Comparar con la 25-26.",
+    ]
+
+
+def test_python_elige_fortalezas_y_debilidades():
+    grupos = datos_para_ia(preparada())["frente_a_la_liga"]
+    assert [m["metrica"] for m in grupos["puntos_fuertes"]] == ["AST%"]
+    # El rebote bajo es propio de un base; Puntos/40 no tiene fiabilidad medida.
+    assert [m["metrica"] for m in grupos["propio_de_su_posicion"]] == ["DRB%"]
+    (puntos,) = grupos["sin_umbral"]
+    assert puntos["metrica"] == "Puntos/40" and "percentil" not in puntos
+
+
+def test_el_acierto_con_muestra_cuenta_y_se_queda_en_tres():
+    v = preparada()
+    v["tiro"][0].pop("muestra_corta")
+    v["tiro"][0]["percentil"] = "97"
+    v["frente_a_la_liga"]["metricas"] += [
+        {"metrica": f"M{i}%", "valor": f"{i},0 %", "percentil": str(70 + i), "tipo": "calidad"}
+        for i in range(4)
+    ]  # fmt: skip
+    grupos = datos_para_ia(v)["frente_a_la_liga"]
+    assert [m["metrica"] for m in grupos["puntos_fuertes"]] == [
+        "AST%",
+        "Triples",
+        "M3%",
+    ]
+    assert len(grupos["otros_altos"]) == 3
 
 
 RESUMEN = " ".join(
     ["Genera juego con balón y anota con regularidad en este arranque."] * 5
 )
+ASISTE = "Genera tiros para sus compañeros (AST% 44,0 %)."
+ASISTE_BASE = (
+    "Asiste en una parte alta de las canastas de su equipo (AST% 44,0 %, percentil 99)."
+)
 
 
 def analisis(**cambios):
     base = {
-        "titular": "Base generador en su mejor momento",
+        "titular": "Base generador con más balón que en la 25-26",
         "resumen": RESUMEN,
-        "fortalezas": ["Puntos/40 de élite."],
+        "fortalezas": [{"metrica": "AST%", "texto": ASISTE}],
         "debilidades": [],
         "que_vigilar": ["Comparar con la 25-26."],
         "rol": "Manda con balón.",
@@ -185,48 +257,96 @@ def analisis(**cambios):
     return base
 
 
+def verificado(**cambios):
+    return verificar(analisis(**cambios), datos_para_ia(preparada()), COMP)
+
+
 def test_verificador_descarta_cifras_inventadas():
-    limpio = verificar(
-        analisis(resumen=RESUMEN + " Promedia 19 puntos. Mejora un 37 %."),
-        datos_para_ia(preparada()),
-        COMP,
-    )
+    limpio = verificado(resumen=RESUMEN + " Promedia 19 puntos. Mejora un 37 %.")
     assert "19 puntos" in limpio["resumen"] and "37" not in limpio["resumen"]
     assert limpio["que_vigilar"] == ["Comparar con la 25-26."]
 
 
-def test_verificador_quita_fortalezas_de_estilo_o_muestra_corta():
-    limpio = verificar(
-        analisis(
-            fortalezas=[
-                "TS% muy alto.",
-                "USG% alto.",
-                "Triples fiables.",
-                "AST% de élite.",
-            ]
-        ),
-        datos_para_ia(preparada()),
-        COMP,
+@pytest.mark.parametrize(
+    "escritas",
+    [
+        [],
+        ["AST% de sobra."],  # el modelo no respeta el esquema
+        [{"metrica": "TS%", "texto": "Convierte con eficiencia (86,0 %)."}],
+        [{"metrica": "AST%", "texto": "Genera mucho para sus compañeros."}],
+        [{"metrica": "AST%", "texto": "Asiste (AST% 44,0 %) y anota 23 puntos."}],
+        [{"metrica": "AST%", "texto": "Asiste con gran eficiencia (AST% 44,0 %)."}],
+        [{"metrica": "AST%", "texto": "Asistente de élite (AST% 44,0 %)."}],
+    ],
+)
+def test_fortalezas_solo_de_las_metricas_elegidas(escritas):
+    assert verificado(fortalezas=escritas)["fortalezas"] == [ASISTE_BASE]
+
+
+def test_se_respeta_la_frase_correcta_del_modelo():
+    limpio = verificado(
+        debilidades=[{"metrica": "DRB%", "texto": "Rebotea poco (DRB% 1,0 %)."}]
     )
-    assert "AST% de élite." in limpio["fortalezas"]
-    assert not {"TS% muy alto.", "USG% alto."} & set(limpio["fortalezas"])
+    assert limpio["fortalezas"] == [ASISTE] and limpio["debilidades"] == []
 
 
 @pytest.mark.parametrize(
     "frase",
     [
-        "Su bajo uso de posesiones condiciona el ataque.",
-        "El uso del balón es limitado en este equipo.",
-        "Firma un TS% irregular (percentil bajo).",
+        "Su eficiencia de tiro es superior a la de la liga.",
+        "Es un base ineficiente.",
+        "Firma un TS% irregular.",
+        "Su acierto exterior sostiene ese rol.",
+        "Convierte el 47,3 % desde lejos.",
         "Puede deberse a un cambio en el vestuario.",
         "Actúa como base titular del equipo.",
+        "Es el principal generador de juego del equipo.",
+        "Su impacto defensivo es mínimo.",
+        "Captura la mayoría de los rebotes.",
+        "Asiste en más de la mitad de las canastas.",
+        "Es vulnerable en defensa.",
+        "Asistente de élite.",
+        "Pieza clave de la segunda unidad.",
+        "Su nivel garantiza minutos.",
+        "Lleva toda una carrera así.",
     ],
 )
-def test_verificador_quita_lecturas_contrarias_a_los_datos(frase):
-    datos = datos_para_ia(preparada())
-    datos["frente_a_la_liga"]["estilo"][0]["nivel"] = "alto"
-    limpio = verificar(analisis(resumen=f"{RESUMEN} {frase}"), datos, COMP)
-    assert frase not in limpio["resumen"] and limpio["resumen"]
+def test_verificador_quita_lo_que_los_datos_no_sostienen(frase):
+    limpio = verificado(
+        resumen=f"{RESUMEN} {frase}", rol=frase, titular=frase, que_vigilar=[frase]
+    )
+    assert frase not in limpio["resumen"] and frase not in limpio["rol"]
+    assert limpio["que_vigilar"] == []
+    assert limpio["titular"] == "Base con su mejor dato en la creación de juego"
+
+
+@pytest.mark.parametrize(
+    "frase",
+    [
+        "Reparte 7 asistencias por partido.",
+        "Tirador de triples por volumen.",
+        "Interior versátil con buen rebote en defensa.",
+        "Recupera protagonismo con menos minutos que en la 25-26.",
+    ],
+)
+def test_verificador_deja_pasar_lo_normal(frase):
+    assert verificado(rol=frase)["rol"] == frase
+
+
+def test_python_completa_lo_que_falta():
+    corto = "Genera juego con balón y anota con regularidad en este arranque. " * 2
+    limpio = verificado(resumen=corto, rol="Asistente de élite.")
+    assert "En la 2026-27 promedia 19,0 puntos y 7,0 asistencias" in limpio["resumen"]
+    assert "En la LDP suma 40 partidos, con 13,8 puntos de media." in limpio["resumen"]
+    assert limpio["rol"].startswith("Juega con un uso del balón ")
+
+
+def test_carrera_pasa_a_ser_la_liga():
+    assert (
+        sin_carrera("En su carrera promedia 13,8 puntos.", COMP)
+        == "En la LDP promedia 13,8 puntos."
+    )
+    assert sin_carrera("La media de su carrera.", COMP) == "La media en la LDP."
 
 
 def test_verificador_rechaza_resumen_vacio():
@@ -241,9 +361,24 @@ def test_dos_paginas_aunque_el_texto_sea_largo():
             "Punto largo que ocupa varias líneas del recuadro de fortalezas. " * 3
         ]
         * 3,
+        debilidades=["Punto largo que ocupa varias líneas del recuadro. " * 3] * 3,
         rol=RESUMEN * 2,
     )
     assert len(maquetar(preparada(), largo, COMP).pages) == 2
+
+
+def test_pdf_enlaza_newsletter_y_servicios():
+    enlaces = [
+        destino
+        for pagina in maquetar(preparada(), analisis(), COMP).pages
+        for tipo, destino, *_ in pagina.links
+        if tipo == "external"
+    ]
+    assert enlaces == [
+        "https://basketmatica.beehiiv.com/"
+        "?utm_source=generador-ldp&utm_medium=pdf&utm_campaign=pie",
+        "https://basketmatica.com/servicios/",
+    ]
 
 
 # ─── Cadena de modelos ────────────────────────────────────────────────────────
@@ -386,3 +521,38 @@ def test_estado_de_la_suscripcion(monkeypatch):
     assert not acceso.consultar_beehiiv("a@b.com", CRED)
     monkeypatch.setattr(acceso.httpx, "get", lambda url, **kw: httpx.Response(404))
     assert not acceso.consultar_beehiiv("a@b.com", CRED)
+
+
+def test_recuento_de_uso_anonimo(monkeypatch, caplog):
+    enviados = []
+
+    def post(url, headers, json, timeout):
+        enviados.append((url, headers, json))
+        raise httpx.ConnectError("sin red")
+
+    monkeypatch.setattr(acceso.httpx, "post", post)
+    monkeypatch.setattr(
+        acceso.threading,
+        "Thread",
+        lambda target, args, daemon: type(
+            "H", (), {"start": lambda s: target(*args)}
+        )(),
+    )
+    acceso.contar(acceso.evento_informe("ACB", False, 2), {})
+    assert not enviados  # sin token no sale nada
+    evento = acceso.evento_limite("NBA", True)
+    acceso.contar(evento, {"GOATCOUNTER_TOKEN": "secreto"})
+    ((_, cabeceras, cuerpo),) = enviados
+    assert cabeceras == {"Authorization": "Bearer secreto"}
+    assert cuerpo == {
+        "no_sessions": True,
+        "hits": [{"path": "generador-nba/suscriptor/limite", "event": True}],
+    }
+    assert "secreto" not in caplog.text
+
+
+def test_numero_de_informe_del_dia():
+    c = acceso.Cuotas()
+    for informe in "aab":
+        c.reservar("yo", 3, informe)
+    assert c.gastados("yo") == 2 and c.gastados("otro") == 0

@@ -13,28 +13,31 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
-from informe_comun import Competicion, preparar_vista
+from informe_comun import Competicion, muestras_tiro, preparar_vista
 from nba_data import obtener_liga
-from referencia import Metrica
+from referencia import UMBRALES_ACB, Metrica
 
 logger = logging.getLogger(__name__)
 
+# Sin umbrales propios de la NBA se usan los de la ACB, como provisionales. El REB% no
+# está medido allí: se le aplica el del rebote defensivo, el más exigente de los dos.
 _METRICAS = (
     Metrica("pts_n", "Puntos/36", "Anotación"),
-    Metrica("ts", "TS%", "Anotación", pct=True),
+    Metrica("ts", "TS%", "Anotación", pct=True, umbral="TS%"),
     Metrica("usg", "USG%", "Anotación", estilo=True, pct=True),
-    Metrica("par3", "3PAr", "Anotación", estilo=True, pct=True),
-    Metrica("ftr", "FTr", "Anotación", estilo=True, pct=True),
-    Metrica("ast_pct", "AST%", "Creación", pct=True),
-    Metrica("tov_pct", "TOV%", "Creación", invertida=True, pct=True),
+    Metrica("par3", "3PAr", "Anotación", estilo=True, pct=True, umbral="3PAr"),
+    Metrica("ftr", "FTr", "Anotación", estilo=True, pct=True, umbral="FTr"),
+    Metrica("ast_pct", "AST%", "Creación", pct=True, umbral="AST%"),
+    Metrica("tov_pct", "TOV%", "Creación", invertida=True, pct=True, umbral="TOV%"),
     Metrica("ast_to", "AST/TO", "Creación"),
-    Metrica("trb_pct", "REB%", "Rebote", pct=True),
-    Metrica("stl_pct", "STL%", "Defensa", pct=True),
-    Metrica("blk_pct", "BLK%", "Defensa", pct=True),
+    Metrica("trb_pct", "REB%", "Rebote", pct=True, umbral="DRB%"),
+    Metrica("stl_pct", "STL%", "Defensa", pct=True, umbral="STL%"),
+    Metrica("blk_pct", "BLK%", "Defensa", pct=True, umbral="BLK%"),
 )
 
 COMPETICION = Competicion(
     nombre="NBA",
+    siglas="NBA",
     fuente="balldontlie · ESPN",
     minutos_normalizacion=36,
     pj_minimo=15,
@@ -58,6 +61,10 @@ COMPETICION = Competicion(
     ),
     metricas_liga=_METRICAS,
     serie_evolucion=("Puntos", "Puntos por partido"),
+    umbrales=UMBRALES_ACB,
+    nota_umbrales=(
+        "Los umbrales de muestra corta están medidos en la ACB y son provisionales para la NBA."
+    ),
 )  # fmt: skip
 
 _POSICIONES = {
@@ -150,11 +157,24 @@ def _tiro(stats: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [linea for linea in lineas if linea]
 
 
+def _muestras(temporadas: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Intentos totales de una o varias temporadas: promedio por partido × partidos."""
+
+    def total(clave: str) -> float:
+        return sum(
+            (_f(t.get(clave)) or 0) * (_f(t.get("Partidos")) or 0) for t in temporadas
+        )
+
+    t3 = total("T3_int")
+    return muestras_tiro(total("TC_int") - t3, t3, total("TL_int"))
+
+
 def construir_vista(player_data: Dict[str, Any]) -> Dict[str, Any]:
     bio = player_data.get("Datos personales", {})
     est = player_data.get("Estadísticas", {})
     ult = est.get("ultima_temporada") or {}
-    carrera = est.get("carrera_promedio") or {}
+    # Lo que ESPN llama «career» solo cuenta sus partidos en la NBA.
+    total_liga = est.get("carrera_promedio") or {}
 
     misc = est.get("avanzadas_ultima") or {}
     if misc.get("Temporada") != ult.get("Temporada"):
@@ -194,14 +214,14 @@ def construir_vista(player_data: Dict[str, Any]) -> Dict[str, Any]:
             "promedios": _claves_es(ult),
         },
         "trayectoria": trayectoria,
-        "carrera": (
+        "total_liga": (
             {
-                **_claves_es(carrera),
-                "Temporada": "Carrera",
+                **_claves_es(total_liga),
+                "Temporada": "Total NBA",
                 "Club": None,
-                "TS%": _ts(carrera),
+                "TS%": _ts(total_liga),
             }
-            if carrera
+            if total_liga
             else {}
         ),
         "tiro": _tiro(ult),
@@ -211,6 +231,11 @@ def construir_vista(player_data: Dict[str, Any]) -> Dict[str, Any]:
             "Triples-dobles": misc.get("Triples_dobles"),
         },
         "nota_temporada": est.get("_nota_temporada"),
+        "muestras": {
+            "temporada": _muestras([ult]),
+            "total_liga": _muestras(temporadas),
+            "trayectoria": [_muestras([t]) for t in temporadas],
+        },
     }
 
 

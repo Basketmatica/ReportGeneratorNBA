@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import nba_data
-from report_nba import construir_vista
+from informe_comun import preparar_vista
+from report_nba import COMPETICION, construir_vista
 
 _TOTALES = [
     "gamesPlayed", "minutes", "points", "rebounds", "assists", "steals", "blocks",
@@ -72,7 +73,7 @@ def test_vista_usa_intentos_oficiales():
                 "ESPN_id": "1",
                 "Posición": "F",
             },
-            "Estadísticas": {"ultima_temporada": ultima},
+            "Estadísticas": {"ultima_temporada": ultima, "carrera_promedio": ultima},
         }
     )
     assert v["ids"]["liga"] == "1"
@@ -80,3 +81,21 @@ def test_vista_usa_intentos_oficiales():
     assert [t["intentados"] for t in v["tiro"]] == ["5.0", "4.0", "2.0"]
     assert v["temporada"]["promedios"]["Recuperaciones"] == "0.8"
     assert v["trayectoria"][0]["TS%"] == "60.7%"
+    assert v["total_liga"]["Temporada"] == "Total NBA"
+    # 50 tiros de 2, 40 triples y 20 libres: todo por debajo de su umbral.
+    preparada = preparar_vista(v, COMPETICION)
+    assert [t["muestra_corta"] for t in preparada["tiro"]] == [
+        "50 tiros de 2, fiabilidad 0,44",
+        "40 triples, fiabilidad 0,16",
+        "20 tiros libres, fiabilidad 0,48",
+    ]
+    assert preparada["muestra_corta"]["total_liga"] == ["TS%"]
+
+
+def test_toda_metrica_de_calidad_declara_su_umbral():
+    sin_medir = {
+        m.etiqueta
+        for m in COMPETICION.metricas_liga
+        if not m.estilo and m.umbral not in COMPETICION.umbrales
+    }
+    assert sin_medir == {"Puntos/36", "AST/TO"}

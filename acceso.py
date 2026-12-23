@@ -1,5 +1,5 @@
 """
-acceso.py — Límite diario de informes, ampliado para suscriptores de la newsletter.
+acceso.py — Límite diario de informes, ampliado para suscriptores, y recuento de uso.
 
 Este archivo es IDÉNTICO en ReportGeneratorACB y ReportGeneratorNBA.
 
@@ -14,6 +14,13 @@ hash con sal aleatoria, y la suscripción se consulta a Beehiiv con
     BEEHIIV_PUBLICATION_ID = "..."
 
 Sin esas dos claves no se pide correo y rige el límite sin registro.
+
+Para saber si el límite está bien puesto, cada informe nuevo y cada aviso de límite
+se cuentan en GoatCounter como eventos sueltos, sin IP, correo ni jugador. Con
+
+    GOATCOUNTER_TOKEN = "..."
+
+Sin esa clave solo quedan en el log de la app.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ for _nombre in ("httpx", "httpcore"):
 LIMITE_ANONIMO = 3
 LIMITE_SUSCRIPTOR = 10
 MAX_CORREOS_POR_DIA = 5  # correos distintos que puede probar un visitante
+GOATCOUNTER_API = "https://basketmatica.goatcounter.com/api/v0/count"
 _TTL_ALTA_S = 3600
 _TTL_BAJA_S = 120  # quien acaba de suscribirse no debe esperar una hora
 TTL_INFORME_S = 7 * 24 * 3600  # lo que dura un PDF en la caché de la app
@@ -89,6 +97,41 @@ def consultar_beehiiv(correo: str, cred: Credenciales) -> bool:
         # Solo el tipo: el mensaje de la excepción puede incluir la URL con el correo.
         raise ComprobacionFallida(exc.__class__.__name__) from None
     raise ComprobacionFallida(f"HTTP {r.status_code}")
+
+
+def evento_informe(siglas: str, suscriptor: bool, numero: int) -> str:
+    """'generador-acb/anonimo/informe-2': el segundo informe del día de ese visitante."""
+    quien = "suscriptor" if suscriptor else "anonimo"
+    return f"generador-{siglas.lower()}/{quien}/informe-{numero}"
+
+
+def evento_limite(siglas: str, suscriptor: bool) -> str:
+    quien = "suscriptor" if suscriptor else "anonimo"
+    return f"generador-{siglas.lower()}/{quien}/limite"
+
+
+def _enviar_evento(evento: str, token: str) -> None:
+    try:
+        r = httpx.post(
+            GOATCOUNTER_API,
+            headers={"Authorization": f"Bearer {token}"},
+            json={"no_sessions": True, "hits": [{"path": evento, "event": True}]},
+            timeout=5.0,
+        )
+        if r.status_code >= 400:
+            logger.warning("GoatCounter: HTTP %d", r.status_code)
+    except httpx.HTTPError as exc:
+        logger.warning("GoatCounter no responde: %s", exc.__class__.__name__)
+
+
+def contar(evento: str, secrets: Dict[str, Any]) -> None:
+    """Cuenta un evento en segundo plano: ni retrasa el informe ni puede romperlo."""
+    logger.info("Uso: %s", evento)
+    token = str(secrets.get("GOATCOUNTER_TOKEN", "")).strip()
+    if token:
+        threading.Thread(
+            target=_enviar_evento, args=(evento, token), daemon=True
+        ).start()
 
 
 @dataclass
@@ -165,9 +208,12 @@ class Cuotas:
     def identidad_suscriptor(self, correo: str) -> str:
         return self._hash(f"correo:{correo.strip().lower()}")
 
-    def restantes(self, identidad: str, limite: int) -> int:
+    def gastados(self, identidad: str) -> int:
         with self._lock:
-            return max(0, limite - len(self._al_dia().usados.get(identidad, ())))
+            return len(self._al_dia().usados.get(identidad, ()))
+
+    def restantes(self, identidad: str, limite: int) -> int:
+        return max(0, limite - self.gastados(identidad))
 
     def reservar(self, identidad: str, limite: int, informe: str) -> Optional[bool]:
         """

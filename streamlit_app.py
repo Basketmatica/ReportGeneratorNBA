@@ -16,6 +16,8 @@ Secrets (Streamlit Cloud → Settings → Secrets):
     # Límite ampliado para suscriptores de la newsletter:
     # BEEHIIV_API_KEY = "..."
     # BEEHIIV_PUBLICATION_ID = "..."
+    # Recuento anónimo de informes y avisos de límite:
+    # GOATCOUNTER_TOKEN = "..."
 """
 
 from __future__ import annotations
@@ -44,6 +46,9 @@ from acceso import (  # noqa: E402
     ComprobacionFallida,
     Credenciales,
     Cuotas,
+    contar,
+    evento_informe,
+    evento_limite,
     ip_cliente,
 )
 from informe_comun import SinEstadisticas, generar_pdf, nombre_fichero  # noqa: E402
@@ -51,7 +56,6 @@ from llm_client import SinCapacidad, cargar_proveedores  # noqa: E402
 from nba_data import obtener_datos_jugador  # noqa: E402
 from report_nba import COMPETICION, preparar_informe  # noqa: E402
 
-NEWSLETTER_URL = "https://basketmatica.beehiiv.com"
 SERVICIOS_URL = "https://basketmatica.com/servicios"
 
 # ─── Design tokens (espejo de :root en global.css) ────────────────────────────
@@ -230,7 +234,8 @@ def identificar(correo: str, cred: Credenciales | None) -> tuple[str, int]:
                 return cuotas().identidad_suscriptor(correo), LIMITE_SUSCRIPTOR
             st.info(
                 "No encontramos ese correo entre los suscriptores. "
-                f"[Suscríbete gratis]({NEWSLETTER_URL}) y vuelve a probar en un par de minutos."
+                f"[Suscríbete gratis]({COMPETICION.enlace_newsletter('app', 'no-suscrito')}) "
+                "y vuelve a probar en un par de minutos."
             )
         except ValueError as exc:
             st.warning(str(exc))
@@ -249,7 +254,10 @@ def avisar_sin_cupo(limite: int, cred: Credenciales | None) -> None:
             f"Has llegado a los {limite} informes nuevos de hoy. Con la newsletter "
             f"(gratis) tienes hasta {LIMITE_SUSCRIPTOR} al día: escribe tu correo arriba."
         )
-        st.link_button("Suscribirme a la newsletter", NEWSLETTER_URL)
+        st.link_button(
+            "Suscribirme a la newsletter",
+            COMPETICION.enlace_newsletter("app", "limite"),
+        )
     else:
         st.warning(
             f"Has llegado a los {limite} informes nuevos de hoy. Mañana tienes más."
@@ -306,7 +314,7 @@ with st.form("form-reporte"):
             )
             st.caption(
                 "Solo se usa para comprobar la suscripción; no se guarda. "
-                f"[Suscribirme gratis]({NEWSLETTER_URL})"
+                f"[Suscribirme gratis]({COMPETICION.enlace_newsletter('app', 'formulario')})"
             )
     enviar = st.form_submit_button("Generar informe PDF")
 
@@ -351,8 +359,10 @@ if enviar:
         informe = hashlib.sha256(vista_json.encode()).hexdigest()
         identidad, limite = identificar(correo, cred)
         reserva = cuotas().reservar(identidad, limite, informe)
+        suscriptor = limite == LIMITE_SUSCRIPTOR
 
         if reserva is None:
+            contar(evento_limite(COMPETICION.siglas, suscriptor), secretos())
             avisar_sin_cupo(limite, cred)
         else:
             try:
@@ -363,6 +373,11 @@ if enviar:
                     cuotas().liberar(identidad, informe)
                 raise
             cuotas().confirmar(informe)
+            if reserva:
+                numero = cuotas().gastados(identidad)
+                contar(
+                    evento_informe(COMPETICION.siglas, suscriptor, numero), secretos()
+                )
 
             st.download_button(
                 label="⬇  Descargar informe PDF",
